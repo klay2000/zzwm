@@ -5,6 +5,11 @@
  * centred on the viewport, canvas-scaled). Type to filter $PATH executables
  * by prefix; Tab accepts the top suggestion; Enter launches; Escape exits.
  *
+ * If the input looks like a filesystem path (starts with ~ or contains a /),
+ * it instead completes real directory entries, so arbitrary executables can
+ * be launched by path -- e.g. ~/bin/foo, ./script.sh, /usr/local/bin/thing.
+ * Directories complete with a trailing / so you can Tab down into them.
+ *
  * Build:  cc -O2 -o zzwm-run runner.c -lX11
  */
 
@@ -14,6 +19,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <regex.h>
+#include <sys/stat.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -36,6 +43,10 @@ typedef struct {
     int   nbins;
     char  *cands[MAXCAND];
     int   ncand;
+    int   cands_owned;    /* cands[] are heap strings to free (path mode) vs bins pointers */
+    regex_t path_re;
+    int   path_re_ok;
+    const char *home;
 } App;
 
 static int has_bin(App *a, const char *name) {
@@ -68,9 +79,71 @@ static void build_cache(App *a) {
     free(p);
 }
 
-static void filter(App *a) {
+static void free_cands(App *a) {
+    if (a->cands_owned)
+        for (int i = 0; i < a->ncand; i++) free(a->cands[i]);
+    a->cands_owned = 0;
     a->ncand = 0;
+}
+
+// input is a path (rather than a bare command) if it starts with ~ or has a /
+static int is_path(App *a) {
+    if (!a->path_re_ok) return a->buf[0] == '~' || strchr(a->buf, '/') != NULL;
+    return regexec(&a->path_re, a->buf, 0, NULL, 0) == 0;
+}
+
+static int cand_cmp(const void *x, const void *y) {
+    return strcmp(*(const char *const *)x, *(const char *const *)y);
+}
+
+// complete filesystem entries: split the input into a directory and a partial
+// basename, list the directory, and offer matches. Candidates keep the input's
+// prefix verbatim (~ and all) so the ghost-text / Tab / Enter paths stay uniform.
+static void filter_paths(App *a) {
+    const char *buf = a->buf;
+    const char *slash = strrchr(buf, '/');
+    char display[BUF_MAX], partial[BUF_MAX], realdir[BUF_MAX * 2];
+
+    if (!slash) {                       // no / yet: only reachable via a leading ~
+        snprintf(display, sizeof display, "~/");
+        snprintf(partial, sizeof partial, "%s", buf + 1);
+        snprintf(realdir, sizeof realdir, "%s/", a->home);
+    } else {
+        size_t dl = (size_t)(slash - buf) + 1;          // through the last /
+        if (dl >= sizeof display) return;
+        memcpy(display, buf, dl); display[dl] = 0;
+        snprintf(partial, sizeof partial, "%s", slash + 1);
+        if (buf[0] == '~')                              // ~/... -> $HOME/...
+            snprintf(realdir, sizeof realdir, "%s%.*s", a->home, (int)(dl - 1), buf + 1);
+        else
+            snprintf(realdir, sizeof realdir, "%.*s", (int)dl, buf);
+    }
+
+    DIR *dp = opendir(realdir);
+    if (!dp) return;
+    size_t plen = strlen(partial);
+    struct dirent *de;
+    while ((de = readdir(dp)) && a->ncand < MAXCAND) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (plen == 0 && de->d_name[0] == '.') continue;   // hide dotfiles until a leading .
+        if (strncmp(de->d_name, partial, plen)) continue;
+        char realfull[BUF_MAX * 3];
+        snprintf(realfull, sizeof realfull, "%s%s", realdir, de->d_name);
+        struct stat st;
+        int isdir = stat(realfull, &st) == 0 && S_ISDIR(st.st_mode);
+        char cand[BUF_MAX * 2];
+        snprintf(cand, sizeof cand, "%s%s%s", display, de->d_name, isdir ? "/" : "");
+        a->cands[a->ncand++] = strdup(cand);
+    }
+    closedir(dp);
+    a->cands_owned = 1;
+    qsort(a->cands, a->ncand, sizeof a->cands[0], cand_cmp);
+}
+
+static void filter(App *a) {
+    free_cands(a);
     if (a->len == 0) return;
+    if (is_path(a)) { filter_paths(a); return; }
     for (int i = 0; i < a->nbins && a->ncand < MAXCAND; i++)
         if (!strncmp(a->bins[i], a->buf, a->len))
             a->cands[a->ncand++] = a->bins[i];
@@ -127,6 +200,10 @@ int main(void) {
     a.gc = XCreateGC(a.dpy, a.win, 0, NULL);
     a.font = XLoadQueryFont(a.dpy, FONT_NAME);
     if (a.font) XSetFont(a.dpy, a.gc, a.font->fid);
+
+    a.home = getenv("HOME");
+    if (!a.home) a.home = "";
+    a.path_re_ok = regcomp(&a.path_re, "^~|/", REG_EXTENDED | REG_NOSUB) == 0;
 
     build_cache(&a);
     XMapWindow(a.dpy, a.win);
