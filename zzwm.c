@@ -94,6 +94,8 @@ typedef struct {
     double move_cx, move_cy;
     Window move_win;
     int    resizing, resize_sx, resize_sy, resize_cw0, resize_ch0;
+    double resize_cx0, resize_cy0;
+    int    resize_left, resize_top;   /* which edges this drag moves (else right/bottom), by start quadrant */
     Window resize_win;
     double last_input;   /* CLOCK_MONOTONIC seconds, updated on any input event */
     int    idle_fired;   /* IDLE_LOCK_CMD already run for the current idle period */
@@ -419,6 +421,13 @@ static void on_button(ZWM *z, XButtonEvent *ev) {
             z->resizing = 1; z->resize_win = c->window;
             z->resize_sx = ev->x_root; z->resize_sy = ev->y_root;
             z->resize_cw0 = c->cw;     z->resize_ch0 = c->ch;
+            z->resize_cx0 = c->cx;     z->resize_cy0 = c->cy;
+            // the drag moves the edges of whichever quadrant it started in (top-left drag
+            // moves the top+left edges, etc.), so any corner can be grabbed
+            int wx, wy;
+            to_client_local(c, &z->vp, ev->x_root, ev->y_root, &wx, &wy);
+            z->resize_left = wx < c->cw / 2;
+            z->resize_top  = wy < c->ch / 2;
         } else {
             return;
         }
@@ -479,36 +488,36 @@ static void snap_translate(ZWM *z, Client *c, double basex, double basey, double
     if (oy) *dy += besty;
 }
 
-// same idea as snap_translate(), but only the bottom-right edge moves
-static void snap_resize(ZWM *z, Client *c, double *dw, double *dh) {
+// same idea as snap_translate(), but only the two edges this drag moves (see resize_left/
+// resize_top) shift. l/t/r/b are the in-progress canvas rect; the fixed edges stay put.
+static void snap_resize(ZWM *z, Client *c, int move_left, int move_top,
+                        double *l, double *t, double *r, double *b) {
     if (!SNAP_ENABLED) return;
-    double l = c->cx, r = l + c->cw + *dw, t = c->cy, b = t + c->ch + *dh;
-    double bestw = SNAP_DIST, besth = SNAP_DIST;
-    Client *ow = NULL, *oh = NULL;
+    double bestx = SNAP_DIST, besty = SNAP_DIST;
+    int gotx = 0, goty = 0;
     for (int i = 0; i < z->nclients; i++) {
         Client *o = &z->clients[i];
         if (o == c) continue;
         double ol = o->cx, orr = o->cx + o->cw, ot = o->cy, ob = o->cy + o->ch;
-        if (t < ob && b > ot) {
-            double wc[2] = { orr - r, (ol - SNAP_GAP) - r };
-            for (int k = 0; k < 2; k++) if (fabs(wc[k]) < fabs(bestw)) { bestw = wc[k]; ow = o; }
+        // moving horizontal edge snaps to another window's vertical edges (flush or SNAP_GAP
+        // apart); require vertical overlap so windows don't snap on a coincidence
+        if (*t < ob && *b > ot) {
+            double edge = move_left ? *l : *r;
+            double cand[2];
+            if (move_left) { cand[0] = ol  - edge; cand[1] = (orr + SNAP_GAP) - edge; }
+            else           { cand[0] = orr - edge; cand[1] = (ol  - SNAP_GAP) - edge; }
+            for (int k = 0; k < 2; k++) if (fabs(cand[k]) < fabs(bestx)) { bestx = cand[k]; gotx = 1; }
         }
-        if (l < orr && r > ol) {
-            double hc[2] = { ob - b, (ot - SNAP_GAP) - b };
-            for (int k = 0; k < 2; k++) if (fabs(hc[k]) < fabs(besth)) { besth = hc[k]; oh = o; }
+        if (*l < orr && *r > ol) {
+            double edge = move_top ? *t : *b;
+            double cand[2];
+            if (move_top) { cand[0] = ot - edge; cand[1] = (ob + SNAP_GAP) - edge; }
+            else          { cand[0] = ob - edge; cand[1] = (ot - SNAP_GAP) - edge; }
+            for (int k = 0; k < 2; k++) if (fabs(cand[k]) < fabs(besty)) { besty = cand[k]; goty = 1; }
         }
     }
-    if (ow && !oh) {
-        double ot = ow->cy, ob = ow->cy + ow->ch;
-        double hc[2] = { ob - b, (ot - SNAP_GAP) - b };
-        for (int k = 0; k < 2; k++) if (fabs(hc[k]) < fabs(besth)) { besth = hc[k]; oh = ow; }
-    } else if (oh && !ow) {
-        double ol = oh->cx, orr = oh->cx + oh->cw;
-        double wc[2] = { orr - r, (ol - SNAP_GAP) - r };
-        for (int k = 0; k < 2; k++) if (fabs(wc[k]) < fabs(bestw)) { bestw = wc[k]; ow = oh; }
-    }
-    if (ow) *dw += bestw;
-    if (oh) *dh += besth;
+    if (gotx) { if (move_left) *l += bestx; else *r += bestx; }
+    if (goty) { if (move_top)  *t += besty; else *b += besty; }
 }
 
 static void on_motion(ZWM *z, XMotionEvent *ev) {
@@ -527,13 +536,18 @@ static void on_motion(ZWM *z, XMotionEvent *ev) {
     } else if (z->resizing) {
         Client *c = find(z, z->resize_win);
         if (c) {
-            double dw = (ev->x_root - z->resize_sx) / z->vp.zoom;
-            double dh = (ev->y_root - z->resize_sy) / z->vp.zoom;
-            snap_resize(z, c, &dw, &dh);
-            int nw = z->resize_cw0 + (int)dw;
-            int nh = z->resize_ch0 + (int)dh;
-            c->cw = nw < 20 ? 20 : nw;
-            c->ch = nh < 20 ? 20 : nh;
+            double dx = (ev->x_root - z->resize_sx) / z->vp.zoom;
+            double dy = (ev->y_root - z->resize_sy) / z->vp.zoom;
+            double l = z->resize_cx0, t = z->resize_cy0;
+            double r = l + z->resize_cw0, b = t + z->resize_ch0;
+            if (z->resize_left) l += dx; else r += dx;
+            if (z->resize_top)  t += dy; else b += dy;
+            snap_resize(z, c, z->resize_left, z->resize_top, &l, &t, &r, &b);
+            // enforce the 20px minimum by pushing the moving edge back, never the fixed one
+            if (r - l < 20) { if (z->resize_left) l = r - 20; else r = l + 20; }
+            if (b - t < 20) { if (z->resize_top)  t = b - 20; else b = t + 20; }
+            c->cx = l; c->cy = t;
+            c->cw = (int)(r - l); c->ch = (int)(b - t);
             park(z, c);
             request_redraw(z);
         }
