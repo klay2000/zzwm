@@ -237,8 +237,11 @@ static void unmanage(ZWM *z, Window w) {
     for (i = 0; i < z->nclients; i++) if (z->clients[i].window == w) break;
     if (i == z->nclients) return;
     z->clients[i] = z->clients[--z->nclients];
-    if (z->move_win == w)   { z->moving = 0;   z->move_win = 0; }
-    if (z->resize_win == w) { z->resizing = 0; z->resize_win = 0; }
+    // a window vanishing mid-drag ends the gesture; release the pointer grab from
+    // on_button() too, else on_release() (which keys off moving/resizing) never ungrabs
+    // and the dead drag leaves all pointer input frozen
+    if (z->move_win == w)   { z->moving = 0;   z->move_win = 0;   XUngrabPointer(z->dpy, CurrentTime); }
+    if (z->resize_win == w) { z->resizing = 0; z->resize_win = 0; XUngrabPointer(z->dpy, CurrentTime); }
     if (z->hover_win == w)  z->hover_win = 0;
     if (z->focused == w) {
         z->focused = z->nclients ? z->clients[z->nclients-1].window : 0;
