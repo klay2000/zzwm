@@ -3,8 +3,8 @@
  *
  * Main Controls
  * -------------
- *   scroll wheel        zoom in / out (centred on cursor)
- *   middle-click drag   pan the canvas
+ *   Super+scroll        zoom in / out (centred on cursor)
+ *   Super+middle-drag   pan the canvas
  *   left/right-click    focus + raise, then forwarded to the window (click
  *                        buttons, links, etc. -- see Architecture)
  *   Super+left-drag     move window on canvas (snaps to other windows'
@@ -37,6 +37,7 @@
 
 #include "appearance.h"
 
+#define GESTURE_MOD  Mod4Mask   // held to turn a click/scroll into a WM gesture (Super)
 #define ZOOM_SPEED   1.1
 #define ZOOM_MIN     0.05
 #define ZOOM_MAX     20.0
@@ -99,6 +100,7 @@ typedef struct {
     Window resize_win;
     double last_input;   /* CLOCK_MONOTONIC seconds, updated on any input event */
     int    idle_fired;   /* IDLE_LOCK_CMD already run for the current idle period */
+    int    mod_grab;     /* we hold the pointer because GESTURE_MOD is down (sync_gesture_grab()) */
 } ZWM;
 
 static int g_other_wm;
@@ -190,6 +192,29 @@ static void raise_client(ZWM *z, Client *c) {
     z->clients[z->nclients - 1] = tmp;
 }
 
+// CapsLock and NumLock are ordinary bits in a key event's modifier state and a passive grab only
+// fires on an *exact* match, so a keybinding registered bare stops working the moment either is
+// latched. Grab all four combinations instead. (The button grabs dodge this with AnyModifier +
+// a sync grab, which keys can't use -- AnyModifier on a key would grab the whole keyboard.)
+static unsigned int numlockmask = 0;
+
+static void update_numlockmask(Display *dpy) {
+    numlockmask = 0;
+    KeyCode nl = XKeysymToKeycode(dpy, XK_Num_Lock);
+    if (!nl) return; // no NumLock key mapped at all: nothing to ignore, mask stays 0
+    XModifierKeymap *m = XGetModifierMapping(dpy);
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < m->max_keypermod; j++)
+            if (m->modifiermap[i * m->max_keypermod + j] == nl) numlockmask = 1 << i;
+    XFreeModifiermap(m);
+}
+
+static void grab_key(Display *dpy, KeyCode code, unsigned int mod, Window w) {
+    unsigned int locks[] = { 0, LockMask, numlockmask, numlockmask|LockMask };
+    for (int i = 0; i < 4; i++)
+        XGrabKey(dpy, code, mod|locks[i], w, True, GrabModeAsync, GrabModeAsync);
+}
+
 // moves the real window off-screen at native size; on_hover() repositions it under the cursor
 static void park(ZWM *z, Client *c) {
     XMoveResizeWindow(z->dpy, c->window, -(c->cw+32), -(c->ch+32), c->cw, c->ch);
@@ -210,9 +235,11 @@ static Client *manage(ZWM *z, Window w) {
     park(z, c);
     // passive sync grab: on_hover() parks the client under the cursor, then on_button() replays
     // the press through so X delivers it (and the rest of the drag) straight to the client
-    XGrabButton(z->dpy, Button1, 0, w, False, ButtonPressMask,
+    // AnyModifier because a passive grab matches the modifier state *exactly*, so an 0-modifier
+    // grab misses as soon as CapsLock is latched and click-to-focus stops working
+    XGrabButton(z->dpy, Button1, AnyModifier, w, False, ButtonPressMask,
                 GrabModeSync, GrabModeAsync, None, None);
-    XGrabButton(z->dpy, Button3, 0, w, False, ButtonPressMask,
+    XGrabButton(z->dpy, Button3, AnyModifier, w, False, ButtonPressMask,
                 GrabModeSync, GrabModeAsync, None, None);
     XDamageCreate(z->dpy, w, XDamageReportNonEmpty);
     return c;
@@ -234,16 +261,42 @@ static void unmanage_override(ZWM *z, Window w) {
         if (z->overrides[i] == w) { z->overrides[i] = z->overrides[--z->noverride]; return; }
 }
 
+// A passive button grab cannot stop a scroll from reaching the client: since XI 2.1 the server
+// reports scrolling as valuator motion and only *emulates* the button 4/5 press afterwards
+// (dix/getevents.c queues the motion first), so by the time a grab on button 4 could activate,
+// every XI2-aware client -- Qt, Chromium, i.e. OpenSCAD and VSCode -- has already scrolled. Only
+// an *active* grab, in place before the scroll arrives, keeps it away from them, so hold one for
+// as long as GESTURE_MOD is down and let every gesture (and the drag it starts) ride on it. Raw
+// key events say when that is without stealing the key from the focused client the way a passive
+// grab on Super would; they carry no modifier state, hence the XQueryPointer.
+static void sync_gesture_grab(ZWM *z) {
+    Window r, ch; int rx, ry, wx, wy; unsigned int mask;
+    if (!XQueryPointer(z->dpy, z->root, &r, &ch, &rx, &ry, &wx, &wy, &mask)) return;
+    if (!!(mask & GESTURE_MOD) == z->mod_grab) return;
+    if (mask & GESTURE_MOD) // failure (someone else's grab, e.g. an open menu) just means no gesture
+        z->mod_grab = XGrabPointer(z->dpy, z->overlay, False,
+                                   ButtonPressMask|ButtonReleaseMask|PointerMotionMask,
+                                   GrabModeAsync, GrabModeAsync, None, None, CurrentTime) == GrabSuccess;
+    else {
+        z->mod_grab = 0;
+        // a drag started under the mod keeps running on this same grab; on_release() drops it
+        if (!z->moving && !z->resizing && !z->panning) XUngrabPointer(z->dpy, CurrentTime);
+    }
+}
+
 static void unmanage(ZWM *z, Window w) {
     int i;
     for (i = 0; i < z->nclients; i++) if (z->clients[i].window == w) break;
     if (i == z->nclients) return;
     z->clients[i] = z->clients[--z->nclients];
-    // a window vanishing mid-drag ends the gesture; release the pointer grab from
-    // on_button() too, else on_release() (which keys off moving/resizing) never ungrabs
-    // and the dead drag leaves all pointer input frozen
-    if (z->move_win == w)   { z->moving = 0;   z->move_win = 0;   XUngrabPointer(z->dpy, CurrentTime); }
-    if (z->resize_win == w) { z->resizing = 0; z->resize_win = 0; XUngrabPointer(z->dpy, CurrentTime); }
+    // a window vanishing mid-drag ends the gesture; drop the pointer grab it was riding too,
+    // else on_release() (which keys off moving/resizing) never ungrabs and the dead drag
+    // leaves all pointer input frozen
+    if (z->move_win == w || z->resize_win == w) {
+        z->moving = z->resizing = 0; z->move_win = z->resize_win = 0;
+        XUngrabPointer(z->dpy, CurrentTime);
+        z->mod_grab = 0; sync_gesture_grab(z); // still ours if the mod is down
+    }
     if (z->hover_win == w)  z->hover_win = 0;
     if (z->focused == w) {
         z->focused = z->nclients ? z->clients[z->nclients-1].window : 0;
@@ -399,44 +452,41 @@ static Client *focus_raise(ZWM *z, Client *c) {
 }
 
 static void on_button(ZWM *z, XButtonEvent *ev) {
-    if (ev->button == 4) { zoom_at(&z->vp, ev->x_root, ev->y_root, ZOOM_SPEED);     request_redraw(z); return; }
-    if (ev->button == 5) { zoom_at(&z->vp, ev->x_root, ev->y_root, 1.0/ZOOM_SPEED); request_redraw(z); return; }
-    if (ev->button == 2) {
-        z->panning = 1; z->pan_sx = ev->x_root; z->pan_sy = ev->y_root;
-        z->pan_vx = z->vp.cx; z->pan_vy = z->vp.cy;
-        XGrabPointer(z->dpy, z->overlay, True, PointerMotionMask|ButtonReleaseMask,
-                     GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
-        return;
-    }
-    if (ev->button != 1 && ev->button != 3) return;
-    if (ev->state & Mod4Mask) { // Super+drag, grabbed globally on the root: a WM gesture, not a client click
-        Client *c = hit(z, ev->x_root, ev->y_root);
-        if (!c) return;
-        c = focus_raise(z, c);
-        if (ev->button == 1 && !c->anchor) {
-            z->moving = 1; z->move_win = c->window;
-            z->move_sx = ev->x_root; z->move_sy = ev->y_root;
-            z->move_cx = c->cx;      z->move_cy = c->cy;
-        } else if (ev->button == 3) {
-            z->resizing = 1; z->resize_win = c->window;
-            z->resize_sx = ev->x_root; z->resize_sy = ev->y_root;
-            z->resize_cw0 = c->cw;     z->resize_ch0 = c->ch;
-            z->resize_cx0 = c->cx;     z->resize_cy0 = c->cy;
-            // the drag moves the edges of whichever quadrant it started in (top-left drag
-            // moves the top+left edges, etc.), so any corner can be grabbed
-            int wx, wy;
-            to_client_local(c, &z->vp, ev->x_root, ev->y_root, &wx, &wy);
-            z->resize_left = wx < c->cw / 2;
-            z->resize_top  = wy < c->ch / 2;
-        } else {
-            return;
+    if (ev->state & GESTURE_MOD) { // a WM gesture, not a client click
+        // the mod grab delivers this and leaves the pointer running, but if that grab failed the
+        // per-client *sync* grab from manage() caught it instead and input stays frozen until
+        // this thaws it. Harmless in the first case, essential in the second.
+        XAllowEvents(z->dpy, AsyncPointer, ev->time);
+        if (ev->button == 4)      { zoom_at(&z->vp, ev->x_root, ev->y_root, ZOOM_SPEED);     request_redraw(z); }
+        else if (ev->button == 5) { zoom_at(&z->vp, ev->x_root, ev->y_root, 1.0/ZOOM_SPEED); request_redraw(z); }
+        else if (ev->button == 2) {
+            z->panning = 1; z->pan_sx = ev->x_root; z->pan_sy = ev->y_root;
+            z->pan_vx = z->vp.cx; z->pan_vy = z->vp.cy;
+        } else if (ev->button == 1 || ev->button == 3) {
+            Client *c = hit(z, ev->x_root, ev->y_root);
+            if (!c) return;
+            c = focus_raise(z, c);
+            if (ev->button == 1 && !c->anchor) {
+                z->moving = 1; z->move_win = c->window;
+                z->move_sx = ev->x_root; z->move_sy = ev->y_root;
+                z->move_cx = c->cx;      z->move_cy = c->cy;
+            } else if (ev->button == 3) {
+                z->resizing = 1; z->resize_win = c->window;
+                z->resize_sx = ev->x_root; z->resize_sy = ev->y_root;
+                z->resize_cw0 = c->cw;     z->resize_ch0 = c->ch;
+                z->resize_cx0 = c->cx;     z->resize_cy0 = c->cy;
+                // the drag moves the edges of whichever quadrant it started in (top-left drag
+                // moves the top+left edges, etc.), so any corner can be grabbed
+                int wx, wy;
+                to_client_local(c, &z->vp, ev->x_root, ev->y_root, &wx, &wy);
+                z->resize_left = wx < c->cw / 2;
+                z->resize_top  = wy < c->ch / 2;
+            } // else: Super+left-drag on an anchor window, which never moves
         }
-        XGrabPointer(z->dpy, z->overlay, True, PointerMotionMask|ButtonReleaseMask,
-                     GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
         return;
     }
 
-    // plain click: per-client grab from manage() fired. focus+raise, then replay so X
+    // not a gesture: the per-client sync grab from manage() fired. focus+raise, then replay so X
     // re-hit-tests and delivers the press (and the rest of the drag) to the client for real.
     Client *c = find(z, ev->window);
     if (c) focus_raise(z, c);
@@ -449,6 +499,8 @@ static void on_release(ZWM *z, XButtonEvent *ev) {
         z->panning = z->moving = z->resizing = 0;
         z->move_win = z->resize_win = 0;
         XUngrabPointer(z->dpy, CurrentTime);
+        z->mod_grab = 0;        // the drag was riding the mod grab: take it back if the mod is
+        sync_gesture_grab(z);   // still down, so the next scroll is still ours
     }
 }
 
@@ -559,7 +611,7 @@ static void on_motion(ZWM *z, XMotionEvent *ev) {
 }
 
 // driven by XI_RawMotion (global on the root), which fires on every pointer move regardless of
-// which window owns a grab, so it never disturbs a drag's implicit grab (see on_button()).
+// which window owns a grab, so it never disturbs the gesture grab a drag runs on.
 // Parks whichever client is under the cursor at the matching real screen position so plain
 // X routing delivers input to the right native pixel (real stacking is untouched here).
 static void on_hover(ZWM *z) {
@@ -640,23 +692,18 @@ int main(void) {
         fputs("zzwm: no XPresent\n", stderr); return 1;
     }
 
+    update_numlockmask(z.dpy);
+
     for (int i = 0; i < NBINDINGS; i++) {
         Binding *b = &bindings[i];
         b->keycode = XKeysymToKeycode(z.dpy, b->keysym);
-        XGrabKey(z.dpy, b->keycode, b->mod, z.root, True, GrabModeAsync, GrabModeAsync);
+        grab_key(z.dpy, b->keycode, b->mod, z.root);
     }
-
-    // Super+move/resize/pan/zoom are WM gestures, grabbed globally on the root, only with Super
-    // held. Plain clicks/scroll/middle-click stay ungrabbed -- they go straight to whatever
-    // client window is under the cursor (manage()'s per-client grab catches plain Button1/3
-    // for the focus-then-replay dance instead).
-    int wheel_btns[] = { Button1, Button3, Button2, Button4, Button5 };
-    for (int i = 0; i < 5; i++)
-        XGrabButton(z.dpy, wheel_btns[i], Mod4Mask, z.root, True, ButtonPressMask,
-                    GrabModeAsync, GrabModeAsync, None, None);
 
     unsigned char ximask[(XI_LASTEVENT + 7) / 8] = {0};
     XISetMask(ximask, XI_RawMotion);
+    XISetMask(ximask, XI_RawKeyPress);
+    XISetMask(ximask, XI_RawKeyRelease);
     XIEventMask evmask = { XIAllMasterDevices, sizeof(ximask), ximask };
     XISelectEvents(z.dpy, z.root, &evmask, 1);
 
@@ -668,7 +715,8 @@ int main(void) {
     // lookup falls through to the root or to a client (which inherits from root, non-reparenting)
     XDefineCursor(z.dpy, z.root, cur); XFreeCursor(z.dpy, cur);
     // empty input shape makes the overlay click-through, so clicks reach whatever client
-    // on_hover() has parked under the cursor; WM gestures don't need this, they're grabbed on the root
+    // on_hover() has parked under the cursor; WM gestures don't need it, they arrive through
+    // the active grab sync_gesture_grab() holds while GESTURE_MOD is down
     XserverRegion empty = XFixesCreateRegion(z.dpy, NULL, 0);
     XFixesSetWindowShapeRegion(z.dpy, z.overlay, ShapeInput, 0, 0, empty);
     XFixesDestroyRegion(z.dpy, empty);
@@ -736,6 +784,8 @@ int main(void) {
         case GenericEvent:
             if (ev.xcookie.extension == z.xi_opcode && XGetEventData(z.dpy, &ev.xcookie)) {
                 if (ev.xcookie.evtype == XI_RawMotion) { mark_activity(&z); on_hover(&z); }
+                else if (ev.xcookie.evtype == XI_RawKeyPress || ev.xcookie.evtype == XI_RawKeyRelease)
+                    { mark_activity(&z); sync_gesture_grab(&z); }
                 XFreeEventData(z.dpy, &ev.xcookie);
             } else if (ev.xcookie.extension == z.present_opcode && XGetEventData(z.dpy, &ev.xcookie)) {
                 if (ev.xcookie.evtype == PresentIdleNotify)
