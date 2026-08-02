@@ -68,6 +68,7 @@ typedef struct {
     int cw, ch, depth;
     int anchor;   /* base window (ANCHOR_NAME, set in config.h) -- can't be closed or moved */
     int restored; /* placement came from a saved _ZZWM_CANVAS_GEOM, not from a fresh guess */
+    Window transient_for;   /* WM_TRANSIENT_FOR: the window this dialog belongs to, else None */
 } Client;
 typedef struct {
     int sw, sh;
@@ -106,6 +107,7 @@ typedef struct {
     double last_input;   /* CLOCK_MONOTONIC seconds, updated on any input event */
     int    idle_fired;   /* IDLE_LOCK_CMD already run for the current idle period */
     int    mod_grab;     /* we hold the pointer because GESTURE_MOD is down (sync_gesture_grab()) */
+    Atom   wm_protocols, wm_delete;   /* ICCCM window-close handshake, see close_client() */
 } ZWM;
 
 static int g_other_wm;
@@ -406,6 +408,7 @@ static Client *manage(ZWM *z, Window w) {
     c->restored = load_client_geom(z, w, &c->cx, &c->cy);
     if (!c->restored) to_canvas(&z->vp, a.x, a.y, &c->cx, &c->cy);
     c->cw = a.width; c->ch = a.height; c->depth = a.depth;
+    if (!XGetTransientForHint(z->dpy, w, &c->transient_for)) c->transient_for = None;
     char *name = NULL;
     c->anchor = XFetchName(z->dpy, w, &name) && name && !strcmp(name, ANCHOR_NAME);
     if (name) XFree(name);
@@ -462,10 +465,31 @@ static void sync_gesture_grab(ZWM *z) {
     }
 }
 
+// ICCCM close: ask the client to shut the window down itself. XDestroyWindow() would yank it
+// out from under the toolkit, which then makes a request against a window it still believes it
+// owns; the resulting BadWindow hits Xlib's default error handler, which exits the process --
+// so closing one dialog took down every *other* window that app had open too.
+// Clients that don't advertise WM_DELETE_WINDOW get XKillClient(), the fallback ICCCM prescribes.
+static void close_client(ZWM *z, Window w) {
+    Atom *protos = NULL;
+    int n = 0, supported = 0;
+    if (XGetWMProtocols(z->dpy, w, &protos, &n)) {
+        for (int i = 0; i < n; i++) if (protos[i] == z->wm_delete) supported = 1;
+        if (protos) XFree(protos);
+    }
+    if (!supported) { XKillClient(z->dpy, w); return; }
+    XEvent ev = { .xclient = { .type = ClientMessage, .window = w,
+                                .message_type = z->wm_protocols, .format = 32 } };
+    ev.xclient.data.l[0] = (long)z->wm_delete;
+    ev.xclient.data.l[1] = CurrentTime;
+    XSendEvent(z->dpy, w, False, NoEventMask, &ev);
+}
+
 static void unmanage(ZWM *z, Window w) {
     int i;
     for (i = 0; i < z->nclients; i++) if (z->clients[i].window == w) break;
     if (i == z->nclients) return;
+    Window parent = z->clients[i].transient_for;
     z->clients[i] = z->clients[--z->nclients];
     // a window vanishing mid-drag ends the gesture; drop the pointer grab it was riding too,
     // else on_release() (which keys off moving/resizing) never ungrabs and the dead drag
@@ -477,7 +501,10 @@ static void unmanage(ZWM *z, Window w) {
     }
     if (z->hover_win == w)  z->hover_win = 0;
     if (z->focused == w) {
-        z->focused = z->nclients ? z->clients[z->nclients-1].window : 0;
+        // a dialog hands focus back to the window it belongs to, not to whatever happens to be
+        // on top -- closing a dialog shouldn't move you to an unrelated app
+        Client *back = parent ? find(z, parent) : NULL;
+        z->focused = back ? back->window : z->nclients ? z->clients[z->nclients-1].window : 0;
         if (z->focused) XSetInputFocus(z->dpy, z->focused, RevertToPointerRoot, CurrentTime);
     }
 }
@@ -840,7 +867,7 @@ static void on_key(ZWM *z, XKeyEvent *ev) {
         case ACT_SPAWN: system(b->arg); break;
         case ACT_CLOSE: {
             Client *c = find(z, z->focused);
-            if (z->focused && (!c || !c->anchor)) XDestroyWindow(z->dpy, z->focused);
+            if (z->focused && (!c || !c->anchor)) close_client(z, z->focused);
             break;
         }
         case ACT_RESTART: restart(z); break;   /* never returns */
@@ -894,6 +921,9 @@ int main(int argc, char **argv) {
     if (!XPresentQueryExtension(z.dpy, &z.present_opcode, &eb, &ee)) {
         fputs("zzwm: no XPresent\n", stderr); return 1;
     }
+
+    z.wm_protocols = XInternAtom(z.dpy, "WM_PROTOCOLS", False);
+    z.wm_delete    = XInternAtom(z.dpy, "WM_DELETE_WINDOW", False);
 
     update_numlockmask(z.dpy);
 
