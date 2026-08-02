@@ -26,7 +26,7 @@ Four binaries: `zzwm` (the main window manager) plus three small utility apps in
 | Super + Middle-click drag | Pan the canvas |
 | Left-click window | Focus (and raise to top) |
 | Super + left-drag | Move window on canvas (no-op on the base window; snaps to other windows' edges, see Configuration) |
-| Super + right-drag | Resize window (also snaps) |
+| Super + right-drag | Resize window (snaps to other windows' edges, and to screen/2ⁿ sizes — see Configuration) |
 | Super + Return | Spawn xterm |
 | Super + Space | Spawn zzwm-run (type a command, Enter to launch) |
 | Super + H | Spawn zzwm-help (keybinding reference) |
@@ -58,6 +58,18 @@ Edit `config.h` and rebuild to change functionality:
   edge has to get to another window's edge before it snaps. Default `12`.
 - `SNAP_GAP` — space (same units) left between two windows when they snap
   side-by-side instead of sitting flush. Default `10`.
+- `SIZE_DETENT_ENABLED` — during a Super+right-drag resize, snap the width
+  and height to the screen divided by a power of two (full, 1/2, 1/4, ...),
+  so windows land on sizes that tile the monitor without measuring. Set to
+  `0` to disable. Default `1`.
+- `SIZE_DETENT_DIST` — how close (canvas units) a width or height has to get
+  to a detent before it locks on. Default `16`.
+- `SIZE_DETENT_LEVELS` — how many halvings are offered, counting full screen
+  as the first. Default `5` (full, 1/2, 1/4, 1/8, 1/16).
+
+  An axis that snapped to another window's edge keeps that snap rather than
+  the detent — the edge alignment is the more specific intent, and letting
+  both fight over one axis would make each feel unreliable.
 - `BAR_CMD` — a shell command; each line of its output becomes one centred
   line in zzwm-bar (window resizes to fit), re-run every `BAR_CMD_INTERVAL`
   seconds. Defaults to a one-liner that prints a clock and a help hint.

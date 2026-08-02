@@ -69,6 +69,16 @@ static Binding bindings[] = {
 #ifndef ZOOM_MAX
 #define ZOOM_MAX   20.0
 #endif
+/* likewise for the size detents, so a config.h predating them still builds */
+#ifndef SIZE_DETENT_ENABLED
+#define SIZE_DETENT_ENABLED 0
+#endif
+#ifndef SIZE_DETENT_DIST
+#define SIZE_DETENT_DIST    16
+#endif
+#ifndef SIZE_DETENT_LEVELS
+#define SIZE_DETENT_LEVELS  5
+#endif
 
 typedef struct {
     Window window;
@@ -760,8 +770,11 @@ static void snap_translate(ZWM *z, Client *c, double basex, double basey, double
 
 // same idea as snap_translate(), but only the two edges this drag moves (see resize_left/
 // resize_top) shift. l/t/r/b are the in-progress canvas rect; the fixed edges stay put.
+// reports through got_x/got_y which axes it claimed, so size_detent() can leave those alone
 static void snap_resize(ZWM *z, Client *c, int move_left, int move_top,
-                        double *l, double *t, double *r, double *b) {
+                        double *l, double *t, double *r, double *b,
+                        int *got_x, int *got_y) {
+    *got_x = *got_y = 0;
     if (!SNAP_ENABLED) return;
     double bestx = SNAP_DIST, besty = SNAP_DIST;
     int gotx = 0, goty = 0;
@@ -788,6 +801,34 @@ static void snap_resize(ZWM *z, Client *c, int move_left, int move_top,
     }
     if (gotx) { if (move_left) *l += bestx; else *r += bestx; }
     if (goty) { if (move_top)  *t += besty; else *b += besty; }
+    *got_x = gotx; *got_y = goty;
+}
+
+// Size detents: a resize drag clicks into widths/heights that are the screen divided by a
+// power of two (full, half, quarter, ...), so windows land on sizes that tile the monitor
+// without measuring. Only the edges this drag moves shift, same as snap_resize(). Axes that
+// already snapped to another window's edge are skipped -- that alignment is the more
+// specific intent, and fighting over one axis would make both feel unreliable.
+static void size_detent(ZWM *z, int move_left, int move_top,
+                        double *l, double *t, double *r, double *b,
+                        int got_x, int got_y) {
+    if (!SIZE_DETENT_ENABLED) return;
+    if (!got_x) {
+        double w = *r - *l, best = SIZE_DETENT_DIST, target = 0;
+        for (int n = 0; n < SIZE_DETENT_LEVELS; n++) {
+            double cand = z->sw / (double)(1 << n);
+            if (fabs(w - cand) < best) { best = fabs(w - cand); target = cand; }
+        }
+        if (target > 0) { if (move_left) *l = *r - target; else *r = *l + target; }
+    }
+    if (!got_y) {
+        double h = *b - *t, best = SIZE_DETENT_DIST, target = 0;
+        for (int n = 0; n < SIZE_DETENT_LEVELS; n++) {
+            double cand = z->sh / (double)(1 << n);
+            if (fabs(h - cand) < best) { best = fabs(h - cand); target = cand; }
+        }
+        if (target > 0) { if (move_top) *t = *b - target; else *b = *t + target; }
+    }
 }
 
 static void on_motion(ZWM *z, XMotionEvent *ev) {
@@ -812,7 +853,9 @@ static void on_motion(ZWM *z, XMotionEvent *ev) {
             double r = l + z->resize_cw0, b = t + z->resize_ch0;
             if (z->resize_left) l += dx; else r += dx;
             if (z->resize_top)  t += dy; else b += dy;
-            snap_resize(z, c, z->resize_left, z->resize_top, &l, &t, &r, &b);
+            int got_x, got_y;
+            snap_resize(z, c, z->resize_left, z->resize_top, &l, &t, &r, &b, &got_x, &got_y);
+            size_detent(z, z->resize_left, z->resize_top, &l, &t, &r, &b, got_x, got_y);
             // enforce the 20px minimum by pushing the moving edge back, never the fixed one
             if (r - l < 20) { if (z->resize_left) l = r - 20; else r = l + 20; }
             if (b - t < 20) { if (z->resize_top)  t = b - 20; else b = t + 20; }

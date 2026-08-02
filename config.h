@@ -49,6 +49,16 @@ BIND(Mod4Mask|Mod1Mask, XK_l, ACT_SPAWN, "pkill -x zzwm &")
 #define SNAP_DIST    12
 #define SNAP_GAP     10
 
+/* Size detents during a Super+right-drag resize: a width or height within
+ * SIZE_DETENT_DIST canvas units of the screen divided by a power of two
+ * (full, 1/2, 1/4, ... down to SIZE_DETENT_LEVELS steps) locks onto it, so
+ * windows land on sizes that tile the monitor without measuring. An axis
+ * that snapped to another window's edge (SNAP_* above) keeps that snap
+ * instead. SIZE_DETENT_ENABLED 0 disables detents entirely. */
+#define SIZE_DETENT_ENABLED 1
+#define SIZE_DETENT_DIST    16
+#define SIZE_DETENT_LEVELS  5
+
 /* Idle locking: after IDLE_LOCK_TIMEOUT seconds with no keyboard/mouse input,
  * IDLE_LOCK_CMD is run once. IDLE_LOCK_TIMEOUT 0 disables idle locking.
  * IDLE_LOCK_CMD is a shell command -- like the spawn bindings above, end it
