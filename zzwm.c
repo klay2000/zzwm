@@ -42,9 +42,6 @@
 #include "appearance.h"
 
 #define GESTURE_MOD  Mod4Mask   // held to turn a click/scroll into a WM gesture (Super)
-#define ZOOM_SPEED   1.1
-#define ZOOM_MIN     0.05
-#define ZOOM_MAX     20.0
 #define MAX_CLIENTS  64
 
 typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART } Action;
@@ -61,6 +58,17 @@ static Binding bindings[] = {
 };
 #undef BIND
 #define NBINDINGS (int)(sizeof(bindings) / sizeof(bindings[0]))
+
+/* ZOOM_* live in config.h; these keep an older config.h that predates them building */
+#ifndef ZOOM_SPEED
+#define ZOOM_SPEED 1.1
+#endif
+#ifndef ZOOM_MIN
+#define ZOOM_MIN   0.05
+#endif
+#ifndef ZOOM_MAX
+#define ZOOM_MAX   20.0
+#endif
 
 typedef struct {
     Window window;

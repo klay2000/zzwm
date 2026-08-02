@@ -46,6 +46,13 @@ Edit `config.h` and rebuild to change functionality:
   `ACT_SPAWN` (run `arg` as a shell command), `ACT_CLOSE` (close the focused
   window), `ACT_RESTART` (restart zzwm in place without closing any windows,
   see [Hot restart](#hot-restart)).
+- `ZOOM_MIN` / `ZOOM_MAX` — how far out and in Super+scroll will go, as a
+  scale factor (`1.0` is native size). Defaults `0.05` (1/20th) and `1.0`,
+  i.e. you can zoom out to survey the canvas but not magnify past native
+  size, where windows are sharpest — raise `ZOOM_MAX` if you want to.
+  Setting both to `1.0` pins the canvas at native scale.
+- `ZOOM_SPEED` — factor one scroll click multiplies the zoom by, so bigger is
+  coarser. Default `1.1` (~7 clicks to double).
 - `SNAP_ENABLED` — set to `0` to disable edge snapping entirely. Default `1`.
 - `SNAP_DIST` — how close (in canvas/native pixels, independent of zoom) an
   edge has to get to another window's edge before it snaps. Default `12`.
