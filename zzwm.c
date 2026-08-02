@@ -19,11 +19,15 @@
 
 #define _DEFAULT_SOURCE
 #include <math.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <sys/select.h>
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
@@ -43,7 +47,7 @@
 #define ZOOM_MAX     20.0
 #define MAX_CLIENTS  64
 
-typedef enum { ACT_SPAWN, ACT_CLOSE } Action;
+typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART } Action;
 typedef struct {
     unsigned int mod;
     KeySym       keysym;
@@ -110,6 +114,110 @@ static double now_secs(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* ---- hot restart -----------------------------------------------------------
+ * zzwm never reparents, so every client survives the WM exiting: re-exec'ing
+ * ourselves picks up a new binary (or a new config.h, which is compile-time)
+ * without a single window closing. The only thing lost across exec is our own
+ * bookkeeping -- where each window sits on the canvas and where the viewport
+ * is -- so stash that in a root-window property first and read it back on
+ * startup. The property lives on the root, not on our connection, so it
+ * outlives the process; restore_state() deletes it once consumed.
+ *
+ * Layout (CARDINAL/32): version, vp.cx*256, vp.cy*256, zoom*65536, focused,
+ * nclients, then 5 words per client (window, cx*256, cy*256, cw, ch) in
+ * bottom-to-top stacking order. Fixed-point because X properties are integers.
+ */
+#define STATE_PROP    "_ZZWM_STATE"
+#define STATE_VERSION 1
+#define STATE_HDR     6
+#define STATE_STRIDE  5
+
+typedef struct {
+    int    valid;
+    double cx, cy, zoom;
+    Window focused;
+    int    n;
+    struct { Window w; double cx, cy; } c[MAX_CLIENTS];
+} SavedState;
+
+static SavedState g_saved;
+static char **g_argv;
+static volatile sig_atomic_t g_restart_req;
+
+static void on_sigusr1(int sig) { (void)sig; g_restart_req = 1; }
+
+static void save_state(ZWM *z) {
+    long buf[STATE_HDR + MAX_CLIENTS * STATE_STRIDE];
+    int n = 0;
+    buf[n++] = STATE_VERSION;
+    buf[n++] = lround(z->vp.cx * 256.0);
+    buf[n++] = lround(z->vp.cy * 256.0);
+    buf[n++] = lround(z->vp.zoom * 65536.0);
+    buf[n++] = (long)z->focused;
+    buf[n++] = z->nclients;
+    for (int i = 0; i < z->nclients; i++) {
+        Client *c = &z->clients[i];
+        buf[n++] = (long)c->window;
+        buf[n++] = lround(c->cx * 256.0);
+        buf[n++] = lround(c->cy * 256.0);
+        buf[n++] = c->cw;
+        buf[n++] = c->ch;
+    }
+    XChangeProperty(z->dpy, z->root, XInternAtom(z->dpy, STATE_PROP, False),
+                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)buf, n);
+}
+
+// reads (without deleting -- main() needs to know a restart is in progress before it
+// can take over the root, see the redirect retry loop) whatever the previous instance left
+static void load_state(Display *dpy, Window root, SavedState *s) {
+    Atom prop = XInternAtom(dpy, STATE_PROP, True), type;
+    int fmt; unsigned long nitems, after; unsigned char *data = NULL;
+    s->valid = 0;
+    if (prop == None) return;
+    if (XGetWindowProperty(dpy, root, prop, 0, STATE_HDR + MAX_CLIENTS * STATE_STRIDE,
+                           False, XA_CARDINAL, &type, &fmt, &nitems, &after, &data)
+            != Success)
+        return;
+    long *v = (long *)data;
+    // format 32 arrives as long[], zero-extended: sign-extend back through int32_t
+    if (data && fmt == 32 && nitems >= STATE_HDR && (int32_t)(uint32_t)v[0] == STATE_VERSION) {
+        s->cx      = (int32_t)(uint32_t)v[1] / 256.0;
+        s->cy      = (int32_t)(uint32_t)v[2] / 256.0;
+        s->zoom    = (int32_t)(uint32_t)v[3] / 65536.0;
+        s->focused = (Window)(uint32_t)v[4];
+        s->n       = (int32_t)(uint32_t)v[5];
+        if (s->n < 0) s->n = 0;
+        if (s->n > MAX_CLIENTS) s->n = MAX_CLIENTS;
+        if ((unsigned long)(STATE_HDR + s->n * STATE_STRIDE) > nitems) s->n = 0;
+        if (s->zoom < ZOOM_MIN || s->zoom > ZOOM_MAX) s->zoom = 1.0;
+        for (int i = 0; i < s->n; i++) {
+            long *e = v + STATE_HDR + i * STATE_STRIDE;
+            s->c[i].w  = (Window)(uint32_t)e[0];
+            s->c[i].cx = (int32_t)(uint32_t)e[1] / 256.0;
+            s->c[i].cy = (int32_t)(uint32_t)e[2] / 256.0;
+        }
+        s->valid = 1;
+    }
+    if (data) XFree(data);
+}
+
+// stash the canvas, drop the connection (which un-redirects the root and releases the
+// overlay for the incoming instance), then exec. execvp() re-resolves the path, so a
+// `make install` that replaced the binary is picked up -- /proc/self/exe would re-run
+// the old, deleted inode.
+static void restart(ZWM *z) {
+    save_state(z);
+    XUngrabPointer(z->dpy, CurrentTime);
+    XUngrabKeyboard(z->dpy, CurrentTime);
+    XSync(z->dpy, False);
+    XCloseDisplay(z->dpy);
+    execvp(g_argv[0], g_argv);
+    char *fallback[] = { (char *)"zzwm", NULL };
+    execvp(fallback[0], fallback);
+    fputs("zzwm: restart failed to exec\n", stderr);
+    _exit(1);
 }
 
 // called on any real input (key, button, motion) to reset the idle-lock countdown
@@ -660,12 +768,15 @@ static void on_key(ZWM *z, XKeyEvent *ev) {
             if (z->focused && (!c || !c->anchor)) XDestroyWindow(z->dpy, z->focused);
             break;
         }
+        case ACT_RESTART: restart(z); break;   /* never returns */
         }
         return;
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argc;
+    g_argv = argv;
     ZWM z = { .vp = { .zoom = 1.0 } };
 
     if (!(z.dpy = XOpenDisplay(NULL))) { fputs("zzwm: no display\n", stderr); return 1; }
@@ -675,9 +786,24 @@ int main(void) {
     z.sh = z.vp.sh = DisplayHeight(z.dpy, scr);
 
     XSetErrorHandler(xerr);
-    XSelectInput(z.dpy, z.root, SubstructureRedirectMask|SubstructureNotifyMask);
-    XSync(z.dpy, False);
-    if (g_other_wm) { fputs("zzwm: another WM running\n", stderr); return 1; }
+    load_state(z.dpy, z.root, &g_saved);
+    if (g_saved.valid) { z.vp.cx = g_saved.cx; z.vp.cy = g_saved.cy; z.vp.zoom = g_saved.zoom; }
+
+    // mid-restart the outgoing instance may not have been reaped by the server yet, and only one
+    // client at a time may hold SubstructureRedirect on the root -- so wait it out rather than
+    // bailing out and leaving the session with no WM at all
+    for (int try = 0; ; try++) {
+        g_other_wm = 0;
+        XSelectInput(z.dpy, z.root, SubstructureRedirectMask|SubstructureNotifyMask);
+        XSync(z.dpy, False);
+        if (!g_other_wm) break;
+        if (!g_saved.valid || try >= 40) { fputs("zzwm: another WM running\n", stderr); return 1; }
+        usleep(50000);
+    }
+
+    struct sigaction sa = { .sa_handler = on_sigusr1 };   // no SA_RESTART: the wait in the
+    sigemptyset(&sa.sa_mask);                             // main loop must break out on EINTR
+    sigaction(SIGUSR1, &sa, NULL);
 
     int eb, ee;
     if (!XCompositeQueryExtension(z.dpy, &eb, &ee)) { fputs("zzwm: no XComposite\n", stderr); return 1; }
@@ -743,27 +869,62 @@ int main(void) {
         }
     }
     if (ch) XFree(ch);
+
+    // put the adopted windows back where the previous instance had them (see save_state())
+    if (g_saved.valid) {
+        for (int i = 0; i < z.nclients; i++) {
+            Client *c = &z.clients[i];
+            int found = 0;
+            for (int k = 0; k < g_saved.n && !found; k++)
+                if (g_saved.c[k].w == c->window) {
+                    c->cx = g_saved.c[k].cx; c->cy = g_saved.c[k].cy; found = 1;
+                }
+            // mapped in the gap between the save and this restore: treat it as a new window
+            if (!found) { c->cx = z.vp.cx - c->cw / 2.0; c->cy = z.vp.cy - c->ch / 2.0; }
+        }
+        // and restack them: the saved list is in bottom-to-top order, which is the array order
+        Client ordered[MAX_CLIENTS];
+        int n = 0;
+        for (int k = 0; k < g_saved.n; k++)
+            for (int i = 0; i < z.nclients; i++)
+                if (z.clients[i].window == g_saved.c[k].w) { ordered[n++] = z.clients[i]; break; }
+        for (int i = 0; i < z.nclients; i++) {
+            int seen = 0;
+            for (int k = 0; k < n && !seen; k++) seen = ordered[k].window == z.clients[i].window;
+            if (!seen) ordered[n++] = z.clients[i];
+        }
+        memcpy(z.clients, ordered, n * sizeof *ordered);
+        for (int i = 0; i < n; i++) XRaiseWindow(z.dpy, z.clients[i].window);
+        if (g_saved.focused && find(&z, g_saved.focused)) {
+            z.focused = g_saved.focused;
+            XSetInputFocus(z.dpy, z.focused, RevertToPointerRoot, CurrentTime);
+        }
+        XDeleteProperty(z.dpy, z.root, XInternAtom(z.dpy, STATE_PROP, False));
+    }
     request_redraw(&z);
     z.last_input = now_secs();
 
     XEvent ev;
     for (;;) {
-        // idle lock: wait for an X event, but wake up early to check the idle timer so
-        // IDLE_LOCK_CMD fires even while nothing else is happening on the connection
-        if (IDLE_LOCK_TIMEOUT > 0) {
-            int fd = ConnectionNumber(z.dpy);
-            while (!XPending(z.dpy)) {
+        // wait for an X event on the connection rather than blocking in XNextEvent, so a
+        // SIGUSR1 restart is noticed (select() returns EINTR) and so the idle-lock timer
+        // still fires while nothing else is happening
+        int fd = ConnectionNumber(z.dpy);
+        while (!XPending(z.dpy)) {
+            if (g_restart_req) restart(&z);   // never returns
+            double wait = 60.0;
+            if (IDLE_LOCK_TIMEOUT > 0) {
                 double idle = now_secs() - z.last_input;
                 if (!z.idle_fired && idle >= IDLE_LOCK_TIMEOUT) {
                     system(IDLE_LOCK_CMD);
                     z.idle_fired = 1;
                 }
-                double wait = z.idle_fired ? 60.0 : IDLE_LOCK_TIMEOUT - idle;
+                if (!z.idle_fired) wait = IDLE_LOCK_TIMEOUT - idle;
                 if (wait < 0) wait = 0;
-                struct timeval tv = { (long)wait, (long)((wait - (long)wait) * 1e6) };
-                fd_set fds; FD_ZERO(&fds); FD_SET(fd, &fds);
-                select(fd + 1, &fds, NULL, NULL, &tv);
             }
+            struct timeval tv = { (long)wait, (long)((wait - (long)wait) * 1e6) };
+            fd_set fds; FD_ZERO(&fds); FD_SET(fd, &fds);
+            select(fd + 1, &fds, NULL, NULL, &tv);
         }
         XNextEvent(z.dpy, &ev);
         if (ev.type == z.damage_event + XDamageNotify) {

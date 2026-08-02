@@ -17,7 +17,7 @@
 
 #include "../appearance.h"
 
-typedef enum { ACT_SPAWN, ACT_CLOSE } Action;
+typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART } Action;
 
 typedef struct {
     unsigned int mod;
@@ -120,6 +120,9 @@ int main(void) {
             if (b->action == ACT_SPAWN)
                 snprintf(line, sizeof line, "%s+%-10s spawn: %s",
                          mods, keyname ? keyname : "?", b->arg ? b->arg : "");
+            else if (b->action == ACT_RESTART)
+                snprintf(line, sizeof line, "%s+%-10s restart zzwm (keeps windows)",
+                         mods, keyname ? keyname : "?");
             else
                 snprintf(line, sizeof line, "%s+%-10s close focused window",
                          mods, keyname ? keyname : "?");

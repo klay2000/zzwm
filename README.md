@@ -31,6 +31,7 @@ Four binaries: `zzwm` (the main window manager) plus three small utility apps in
 | Super + Space | Spawn zzwm-run (type a command, Enter to launch) |
 | Super + H | Spawn zzwm-help (keybinding reference) |
 | Super + Q | Close focused window (no-op on the base window) |
+| Super + Shift + R | Restart zzwm in place, keeping every window open (see Hot restart) |
 
 ## Configuration
 
@@ -43,7 +44,8 @@ Edit `config.h` and rebuild to change functionality:
 - Keybindings — each line is `BIND(modifier, keysym, action, arg)`, e.g.
   `BIND(Mod4Mask, XK_Return, ACT_SPAWN, "xterm &")`. Available actions:
   `ACT_SPAWN` (run `arg` as a shell command), `ACT_CLOSE` (close the focused
-  window).
+  window), `ACT_RESTART` (restart zzwm in place without closing any windows,
+  see [Hot restart](#hot-restart)).
 - `SNAP_ENABLED` — set to `0` to disable edge snapping entirely. Default `1`.
 - `SNAP_DIST` — how close (in canvas/native pixels, independent of zoom) an
   edge has to get to another window's edge before it snaps. Default `12`.
@@ -97,6 +99,30 @@ Then open windows on `:1`:
 ```sh
 DISPLAY=:1 xterm &
 ```
+
+## Hot restart
+
+Everything in zzwm is compile-time configurable, so picking up a change means
+running a new binary — but not losing your session. zzwm never reparents
+windows, so it can re-exec itself and re-adopt every client that's already
+open. Canvas positions, stacking order, focus, and the viewport (pan + zoom)
+are saved to a root-window property across the exec and restored on the way
+back up, so a restart is visually a no-op.
+
+Three ways to trigger it:
+
+```sh
+make reload           # rebuild + install + restart the running zzwm
+pkill -USR1 -x zzwm   # restart whatever's already installed
+```
+
+or press **Super+Shift+R** (the `ACT_RESTART` binding in `config.h`).
+
+Caveats: only zzwm's own state survives — a client that can't cope with a
+brief moment of no window manager is on its own, and windows opened by the
+old instance but not yet mapped land at the viewport centre. `make reload`
+restarts the WM only; `zzwm-bar` and other utility apps keep running as the
+ordinary clients they are, so restart them by hand if you rebuilt those.
 
 ## Installation
 
