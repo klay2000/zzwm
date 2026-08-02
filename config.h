@@ -27,12 +27,14 @@ BIND(Mod4Mask|Mod1Mask, XK_l, ACT_SPAWN, "pkill -x zzwm &")
 
 /* Zoom limits and step. ZOOM_MIN/ZOOM_MAX are the furthest out and furthest
  * in Super+scroll will go, as a scale factor: 1.0 is native size, 0.05 is
- * 1/20th (a wide view of the canvas), 20.0 is 20x magnification. ZOOM_SPEED
- * is the factor one scroll click multiplies the zoom by, so bigger means
- * coarser steps -- 1.1 takes ~7 clicks to double. Setting ZOOM_MIN and
- * ZOOM_MAX both to 1.0 pins the canvas at native scale. */
+ * 1/20th (a wide view of the canvas). ZOOM_MAX defaults to 1.0 -- windows
+ * are sharpest at native scale and magnifying past it just interpolates --
+ * but raise it if you want to zoom in past full size. ZOOM_SPEED is the
+ * factor one scroll click multiplies the zoom by, so bigger means coarser
+ * steps -- 1.1 takes ~7 clicks to halve. Setting ZOOM_MIN and ZOOM_MAX both
+ * to 1.0 pins the canvas at native scale. */
 #define ZOOM_MIN   0.05
-#define ZOOM_MAX   20.0
+#define ZOOM_MAX   1.0
 #define ZOOM_SPEED 1.1
 
 /* Edge snapping during Super-drag move/resize: an edge within SNAP_DIST
