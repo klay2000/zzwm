@@ -67,6 +67,7 @@ typedef struct {
     double cx, cy;
     int cw, ch, depth;
     int anchor;   /* base window (ANCHOR_NAME, set in config.h) -- can't be closed or moved */
+    int restored; /* placement came from a saved _ZZWM_CANVAS_GEOM, not from a fresh guess */
 } Client;
 typedef struct {
     int sw, sh;
@@ -203,6 +204,72 @@ static void load_state(Display *dpy, Window root, SavedState *s) {
     if (data) XFree(data);
 }
 
+/* ---- durable per-window placement ------------------------------------------
+ * save_state() above only runs on a *graceful* restart, so a crash, a kill, or
+ * a build without the SIGUSR1 handler loses every position: the next instance
+ * adopts each window at its real X geometry, which is the off-screen spot
+ * park() left it in, so the canvas comes up empty. Mirror each window's canvas
+ * placement onto the window itself as a property, updated whenever it changes.
+ * Properties belong to the window rather than to our connection, so they
+ * outlive the WM however it dies, and any later instance can put the window
+ * back. The viewport goes on the root for the same reason.
+ */
+#define GEOM_PROP "_ZZWM_CANVAS_GEOM"   /* per client: cx*256, cy*256, cw, ch */
+#define VIEW_PROP "_ZZWM_VIEWPORT"      /* on root:    cx*256, cy*256, zoom*65536 */
+
+static void save_client_geom(ZWM *z, Client *c) {
+    long g[4] = { lround(c->cx * 256.0), lround(c->cy * 256.0), c->cw, c->ch };
+    XChangeProperty(z->dpy, c->window, XInternAtom(z->dpy, GEOM_PROP, False),
+                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)g, 4);
+}
+
+static int load_client_geom(ZWM *z, Window w, double *cx, double *cy) {
+    Atom prop = XInternAtom(z->dpy, GEOM_PROP, True), type;
+    int fmt; unsigned long nitems, after; unsigned char *data = NULL;
+    if (prop == None) return 0;
+    if (XGetWindowProperty(z->dpy, w, prop, 0, 4, False, XA_CARDINAL,
+                           &type, &fmt, &nitems, &after, &data) != Success)
+        return 0;
+    int ok = 0;
+    if (data && fmt == 32 && nitems >= 2) {
+        long *v = (long *)data;
+        *cx = (int32_t)(uint32_t)v[0] / 256.0;
+        *cy = (int32_t)(uint32_t)v[1] / 256.0;
+        ok = 1;
+    }
+    if (data) XFree(data);
+    return ok;
+}
+
+static void save_viewport(ZWM *z) {
+    long v[3] = { lround(z->vp.cx * 256.0), lround(z->vp.cy * 256.0),
+                  lround(z->vp.zoom * 65536.0) };
+    XChangeProperty(z->dpy, z->root, XInternAtom(z->dpy, VIEW_PROP, False),
+                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)v, 3);
+}
+
+static int load_viewport(Display *dpy, Window root, Viewport *vp) {
+    Atom prop = XInternAtom(dpy, VIEW_PROP, True), type;
+    int fmt; unsigned long nitems, after; unsigned char *data = NULL;
+    if (prop == None) return 0;
+    if (XGetWindowProperty(dpy, root, prop, 0, 3, False, XA_CARDINAL,
+                           &type, &fmt, &nitems, &after, &data) != Success)
+        return 0;
+    int ok = 0;
+    if (data && fmt == 32 && nitems >= 3) {
+        long *v = (long *)data;
+        double zoom = (int32_t)(uint32_t)v[2] / 65536.0;
+        if (zoom >= ZOOM_MIN && zoom <= ZOOM_MAX) {
+            vp->cx = (int32_t)(uint32_t)v[0] / 256.0;
+            vp->cy = (int32_t)(uint32_t)v[1] / 256.0;
+            vp->zoom = zoom;
+            ok = 1;
+        }
+    }
+    if (data) XFree(data);
+    return ok;
+}
+
 // stash the canvas, drop the connection (which un-redirects the root and releases the
 // overlay for the incoming instance), then exec. execvp() re-resolves the path, so a
 // `make install` that replaced the binary is picked up -- /proc/self/exe would re-run
@@ -334,7 +401,10 @@ static Client *manage(ZWM *z, Window w) {
     if (!XGetWindowAttributes(z->dpy, w, &a)) return NULL;
     Client *c = &z->clients[z->nclients++];
     c->window = w;
-    to_canvas(&z->vp, a.x, a.y, &c->cx, &c->cy);
+    // a placement saved by a previous instance wins: the window's real geometry is
+    // wherever park() left it, which is off-screen and meaningless as a canvas position
+    c->restored = load_client_geom(z, w, &c->cx, &c->cy);
+    if (!c->restored) to_canvas(&z->vp, a.x, a.y, &c->cx, &c->cy);
     c->cw = a.width; c->ch = a.height; c->depth = a.depth;
     char *name = NULL;
     c->anchor = XFetchName(z->dpy, w, &name) && name && !strcmp(name, ANCHOR_NAME);
@@ -508,6 +578,7 @@ static void on_map(ZWM *z, XMapRequestEvent *ev) {
             c->cx = z->vp.cx - c->cw / 2.0;
             c->cy = z->vp.cy - c->ch / 2.0;
         }
+        save_client_geom(z, c);
     }
     XMapWindow(z->dpy, ev->window);
     if (c) { z->focused = c->window; XSetInputFocus(z->dpy, c->window, RevertToPointerRoot, CurrentTime); }
@@ -565,8 +636,8 @@ static void on_button(ZWM *z, XButtonEvent *ev) {
         // per-client *sync* grab from manage() caught it instead and input stays frozen until
         // this thaws it. Harmless in the first case, essential in the second.
         XAllowEvents(z->dpy, AsyncPointer, ev->time);
-        if (ev->button == 4)      { zoom_at(&z->vp, ev->x_root, ev->y_root, ZOOM_SPEED);     request_redraw(z); }
-        else if (ev->button == 5) { zoom_at(&z->vp, ev->x_root, ev->y_root, 1.0/ZOOM_SPEED); request_redraw(z); }
+        if (ev->button == 4)      { zoom_at(&z->vp, ev->x_root, ev->y_root, ZOOM_SPEED);     save_viewport(z); request_redraw(z); }
+        else if (ev->button == 5) { zoom_at(&z->vp, ev->x_root, ev->y_root, 1.0/ZOOM_SPEED); save_viewport(z); request_redraw(z); }
         else if (ev->button == 2) {
             z->panning = 1; z->pan_sx = ev->x_root; z->pan_sy = ev->y_root;
             z->pan_vx = z->vp.cx; z->pan_vy = z->vp.cy;
@@ -604,6 +675,10 @@ static void on_button(ZWM *z, XButtonEvent *ev) {
 static void on_release(ZWM *z, XButtonEvent *ev) {
     if ((ev->button == 2 && z->panning) || (ev->button == 1 && z->moving) ||
         (ev->button == 3 && z->resizing)) {
+        // persist what the drag changed, once, at the end -- not on every motion event
+        if (z->panning) save_viewport(z);
+        Client *c = find(z, z->moving ? z->move_win : z->resize_win);
+        if (c) save_client_geom(z, c);
         z->panning = z->moving = z->resizing = 0;
         z->move_win = z->resize_win = 0;
         XUngrabPointer(z->dpy, CurrentTime);
@@ -788,6 +863,8 @@ int main(int argc, char **argv) {
     XSetErrorHandler(xerr);
     load_state(z.dpy, z.root, &g_saved);
     if (g_saved.valid) { z.vp.cx = g_saved.cx; z.vp.cy = g_saved.cy; z.vp.zoom = g_saved.zoom; }
+    else load_viewport(z.dpy, z.root, &z.vp);   // no graceful handover: fall back to the
+                                                // viewport the last instance left on the root
 
     // mid-restart the outgoing instance may not have been reaped by the server yet, and only one
     // client at a time may hold SubstructureRedirect on the root -- so wait it out rather than
@@ -879,8 +956,9 @@ int main(int argc, char **argv) {
                 if (g_saved.c[k].w == c->window) {
                     c->cx = g_saved.c[k].cx; c->cy = g_saved.c[k].cy; found = 1;
                 }
-            // mapped in the gap between the save and this restore: treat it as a new window
-            if (!found) { c->cx = z.vp.cx - c->cw / 2.0; c->cy = z.vp.cy - c->ch / 2.0; }
+            // mapped in the gap between the save and this restore: keep whatever the
+            // window's own saved placement says, else treat it as a brand-new window
+            if (!found && !c->restored) { c->cx = z.vp.cx - c->cw / 2.0; c->cy = z.vp.cy - c->ch / 2.0; }
         }
         // and restack them: the saved list is in bottom-to-top order, which is the array order
         Client ordered[MAX_CLIENTS];

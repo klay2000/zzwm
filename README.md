@@ -118,11 +118,21 @@ pkill -USR1 -x zzwm   # restart whatever's already installed
 
 or press **Super+Shift+R** (the `ACT_RESTART` binding in `config.h`).
 
+Placement survives an *ungraceful* exit too — a crash, a `kill`, or running a
+build with no restart support. Each window's canvas position is mirrored onto
+the window itself as a `_ZZWM_CANVAS_GEOM` property whenever it changes, and
+the viewport onto the root as `_ZZWM_VIEWPORT`. Properties belong to the
+window rather than to zzwm's connection, so they outlive the process however
+it dies, and the next instance puts everything back. Without this a fresh
+instance would adopt each window at its real X geometry — the off-screen spot
+zzwm parks windows in — and come up with an empty canvas.
+
 Caveats: only zzwm's own state survives — a client that can't cope with a
-brief moment of no window manager is on its own, and windows opened by the
-old instance but not yet mapped land at the viewport centre. `make reload`
-restarts the WM only; `zzwm-bar` and other utility apps keep running as the
-ordinary clients they are, so restart them by hand if you rebuilt those.
+brief moment of no window manager is on its own. Stacking order and focus are
+restored on a graceful restart only; after a crash, windows come back in
+whatever order X reports them. `make reload` restarts the WM only; `zzwm-bar`
+and other utility apps keep running as the ordinary clients they are, so
+restart them by hand if you rebuilt those.
 
 ## Installation
 
