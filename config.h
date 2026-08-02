@@ -11,15 +11,24 @@
  * (Mod4Mask = Super, Mod1Mask = Alt, ShiftMask, ControlMask, ...); OR several
  * together (e.g. Mod4Mask|Mod1Mask) to require holding multiple keys at
  * once. keysym from <X11/keysym.h>; action is ACT_SPAWN (run arg as a shell
- * command), ACT_CLOSE (close the focused window, arg ignored), or ACT_RESTART
+ * command), ACT_CLOSE (close the focused window, arg ignored), ACT_RESTART
  * (re-exec zzwm in place, arg ignored -- picks up a rebuilt binary/config
- * without closing any windows; see "Hot restart" in the README). Below are
- * some example bindings -- edit, add, or remove as you like.
+ * without closing any windows; see "Hot restart" in the README), or one of
+ * the view/size actions (all ignore arg): ACT_VIEW_FOCUSED (centre and fit
+ * the viewport on the focused window), ACT_VIEW_ALL (fit every window on
+ * screen at once), ACT_ZOOM_FULL (jump back to native scale), ACT_GROW /
+ * ACT_SHRINK (step the focused window one screen/2^n size detent bigger or
+ * smaller, keeping its top-left corner). Below are some example bindings --
+ * edit, add, or remove as you like.
  *   Super+Return        spawn xterm
  *   Super+Space         spawn zzwm-run (app launcher, included in utility-apps/)
  *   Super+H             spawn zzwm-help (keybinding reference, included in utility-apps/)
  *   Super+Q             close focused window
  *   Super+Shift+R       restart zzwm in place, keeping all windows
+ *   Super+F             centre + fit the view on the focused window
+ *   Super+A             fit all windows on screen
+ *   Super+0             back to native scale (zoom 1.0)
+ *   Super+= / Super+-   grow / shrink the focused window by one detent
  *   Super+Alt+L         logout (multi-key bind example)
 */
 BIND(Mod4Mask, XK_Return, ACT_SPAWN, "xterm &")
@@ -27,6 +36,11 @@ BIND(Mod4Mask, XK_space,  ACT_SPAWN, "zzwm-run &")
 BIND(Mod4Mask, XK_h,      ACT_SPAWN, "zzwm-help &")
 BIND(Mod4Mask, XK_q,      ACT_CLOSE, NULL)
 BIND(Mod4Mask|ShiftMask, XK_r, ACT_RESTART, NULL)
+BIND(Mod4Mask, XK_f,      ACT_VIEW_FOCUSED, NULL)
+BIND(Mod4Mask, XK_a,      ACT_VIEW_ALL,     NULL)
+BIND(Mod4Mask, XK_0,      ACT_ZOOM_FULL,    NULL)
+BIND(Mod4Mask, XK_equal,  ACT_GROW,         NULL)
+BIND(Mod4Mask, XK_minus,  ACT_SHRINK,       NULL)
 BIND(Mod4Mask|Mod1Mask, XK_l, ACT_SPAWN, "pkill -x zzwm &")
 
 /* Zoom limits and step. ZOOM_MIN/ZOOM_MAX are the furthest out and furthest
@@ -58,6 +72,10 @@ BIND(Mod4Mask|Mod1Mask, XK_l, ACT_SPAWN, "pkill -x zzwm &")
 #define SIZE_DETENT_ENABLED 1
 #define SIZE_DETENT_DIST    16
 #define SIZE_DETENT_LEVELS  5
+
+/* How much air ACT_VIEW_FOCUSED/ACT_VIEW_ALL leave around what they fit:
+ * 1.0 is edge to edge, 1.06 leaves a 6% margin. */
+#define VIEW_MARGIN 1.06
 
 /* Idle locking: after IDLE_LOCK_TIMEOUT seconds with no keyboard/mouse input,
  * IDLE_LOCK_CMD is run once. IDLE_LOCK_TIMEOUT 0 disables idle locking.

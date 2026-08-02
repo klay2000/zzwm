@@ -32,6 +32,10 @@ Four binaries: `zzwm` (the main window manager) plus three small utility apps in
 | Super + H | Spawn zzwm-help (keybinding reference) |
 | Super + Q | Close focused window (no-op on the base window) |
 | Super + Shift + R | Restart zzwm in place, keeping every window open (see Hot restart) |
+| Super + F | Centre and fit the view on the focused window |
+| Super + A | Fit every window on screen at once |
+| Super + 0 | Jump back to native scale (zoom 1.0) |
+| Super + = / Super + - | Grow / shrink the focused window one screen/2ⁿ detent |
 
 ## Configuration
 
@@ -45,7 +49,14 @@ Edit `config.h` and rebuild to change functionality:
   `BIND(Mod4Mask, XK_Return, ACT_SPAWN, "xterm &")`. Available actions:
   `ACT_SPAWN` (run `arg` as a shell command), `ACT_CLOSE` (close the focused
   window), `ACT_RESTART` (restart zzwm in place without closing any windows,
-  see [Hot restart](#hot-restart)).
+  see [Hot restart](#hot-restart)), `ACT_VIEW_FOCUSED` (centre and fit the
+  view on the focused window), `ACT_VIEW_ALL` (fit every window on screen),
+  `ACT_ZOOM_FULL` (back to native scale), `ACT_GROW` / `ACT_SHRINK` (step the
+  focused window one size detent, keeping its top-left corner).
+
+  The view actions never magnify past `ZOOM_MAX`, so with the default
+  `ZOOM_MAX` of `1.0` they zoom out to fit when something doesn't fit and
+  otherwise just recentre.
 - `ZOOM_MIN` / `ZOOM_MAX` — how far out and in Super+scroll will go, as a
   scale factor (`1.0` is native size). Defaults `0.05` (1/20th) and `1.0`,
   i.e. you can zoom out to survey the canvas but not magnify past native
@@ -65,7 +76,10 @@ Edit `config.h` and rebuild to change functionality:
 - `SIZE_DETENT_DIST` — how close (canvas units) a width or height has to get
   to a detent before it locks on. Default `16`.
 - `SIZE_DETENT_LEVELS` — how many halvings are offered, counting full screen
-  as the first. Default `5` (full, 1/2, 1/4, 1/8, 1/16).
+  as the first. Default `5` (full, 1/2, 1/4, 1/8, 1/16). `ACT_GROW`/
+  `ACT_SHRINK` step through these same levels.
+- `VIEW_MARGIN` — air left around what `ACT_VIEW_FOCUSED`/`ACT_VIEW_ALL` fit.
+  `1.0` is edge to edge, default `1.06` leaves a 6% margin.
 
   An axis that snapped to another window's edge keeps that snap rather than
   the detent — the edge alignment is the more specific intent, and letting

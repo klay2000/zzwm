@@ -44,7 +44,9 @@
 #define GESTURE_MOD  Mod4Mask   // held to turn a click/scroll into a WM gesture (Super)
 #define MAX_CLIENTS  64
 
-typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART } Action;
+typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART,
+               ACT_VIEW_FOCUSED, ACT_VIEW_ALL, ACT_ZOOM_FULL,
+               ACT_GROW, ACT_SHRINK } Action;
 typedef struct {
     unsigned int mod;
     KeySym       keysym;
@@ -413,6 +415,65 @@ static void grab_key(Display *dpy, KeyCode code, unsigned int mod, Window w) {
 // moves the real window off-screen at native size; on_hover() repositions it under the cursor
 static void park(ZWM *z, Client *c) {
     XMoveResizeWindow(z->dpy, c->window, -(c->cw+32), -(c->ch+32), c->cw, c->ch);
+}
+
+/* ---- view and size hotkeys (see config.h bindings) ------------------------- */
+
+// centre the viewport on a canvas rect and pick the zoom that just fits it,
+// VIEW_MARGIN leaving a little air around the edges
+static void view_rect(ZWM *z, double l, double t, double w, double h) {
+    if (w <= 0 || h <= 0) return;
+    double zx = z->sw / (w * VIEW_MARGIN), zy = z->sh / (h * VIEW_MARGIN);
+    double zoom = zx < zy ? zx : zy;
+    z->vp.zoom = zoom < ZOOM_MIN ? ZOOM_MIN : zoom > ZOOM_MAX ? ZOOM_MAX : zoom;
+    z->vp.cx = l + w / 2.0;
+    z->vp.cy = t + h / 2.0;
+}
+
+static void view_focused(ZWM *z) {
+    Client *c = find(z, z->focused);
+    if (!c) return;
+    view_rect(z, c->cx, c->cy, c->cw, c->ch);
+}
+
+static void view_all(ZWM *z) {
+    if (!z->nclients) return;
+    double l = z->clients[0].cx, t = z->clients[0].cy;
+    double r = l + z->clients[0].cw, b = t + z->clients[0].ch;
+    for (int i = 1; i < z->nclients; i++) {
+        Client *c = &z->clients[i];
+        if (c->cx < l) l = c->cx;
+        if (c->cy < t) t = c->cy;
+        if (c->cx + c->cw > r) r = c->cx + c->cw;
+        if (c->cy + c->ch > b) b = c->cy + c->ch;
+    }
+    view_rect(z, l, t, r - l, b - t);
+}
+
+// which screen/2^n step a size currently sits on (nearest one, so a hand-resized
+// window still steps sensibly rather than refusing to move)
+static int detent_level(double size, double screen) {
+    if (size <= 0) return SIZE_DETENT_LEVELS - 1;
+    int n = (int)lround(log2(screen / size));
+    if (n < 0) n = 0;
+    if (n > SIZE_DETENT_LEVELS - 1) n = SIZE_DETENT_LEVELS - 1;
+    return n;
+}
+
+// step the focused window one detent bigger (dir -1) or smaller (dir +1), each axis
+// against its own screen dimension. The top-left corner stays put.
+static void resize_step(ZWM *z, int dir) {
+    Client *c = find(z, z->focused);
+    if (!c) return;
+    int nw = detent_level(c->cw, z->sw) + dir;
+    int nh = detent_level(c->ch, z->sh) + dir;
+    if (nw < 0) nw = 0;
+    if (nh < 0) nh = 0;
+    if (nw > SIZE_DETENT_LEVELS - 1) nw = SIZE_DETENT_LEVELS - 1;
+    if (nh > SIZE_DETENT_LEVELS - 1) nh = SIZE_DETENT_LEVELS - 1;
+    c->cw = (int)(z->sw / (double)(1 << nw) + 0.5);
+    c->ch = (int)(z->sh / (double)(1 << nh) + 0.5);
+    park(z, c);
 }
 
 static Client *manage(ZWM *z, Window w) {
@@ -922,6 +983,21 @@ static void on_key(ZWM *z, XKeyEvent *ev) {
             break;
         }
         case ACT_RESTART: restart(z); break;   /* never returns */
+        case ACT_VIEW_FOCUSED: view_focused(z); save_viewport(z); break;
+        case ACT_VIEW_ALL:     view_all(z);     save_viewport(z); break;
+        case ACT_ZOOM_FULL: {
+            double zoom = 1.0;   // native scale, if the configured limits allow it
+            z->vp.zoom = zoom < ZOOM_MIN ? ZOOM_MIN : zoom > ZOOM_MAX ? ZOOM_MAX : zoom;
+            save_viewport(z);
+            break;
+        }
+        case ACT_GROW:
+        case ACT_SHRINK: {
+            resize_step(z, b->action == ACT_GROW ? -1 : 1);
+            Client *c = find(z, z->focused);
+            if (c) save_client_geom(z, c);
+            break;
+        }
         }
         return;
     }

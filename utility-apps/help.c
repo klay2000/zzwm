@@ -17,7 +17,22 @@
 
 #include "../appearance.h"
 
-typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART } Action;
+typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART,
+               ACT_VIEW_FOCUSED, ACT_VIEW_ALL, ACT_ZOOM_FULL,
+               ACT_GROW, ACT_SHRINK } Action;
+
+static const char *action_desc(Action a) {
+    switch (a) {
+    case ACT_CLOSE:        return "close focused window";
+    case ACT_RESTART:      return "restart zzwm (keeps windows)";
+    case ACT_VIEW_FOCUSED: return "fit view on focused window";
+    case ACT_VIEW_ALL:     return "fit all windows on screen";
+    case ACT_ZOOM_FULL:    return "zoom back to native scale";
+    case ACT_GROW:         return "grow focused window one detent";
+    case ACT_SHRINK:       return "shrink focused window one detent";
+    default:               return "?";
+    }
+}
 
 typedef struct {
     unsigned int mod;
@@ -120,12 +135,9 @@ int main(void) {
             if (b->action == ACT_SPAWN)
                 snprintf(line, sizeof line, "%s+%-10s spawn: %s",
                          mods, keyname ? keyname : "?", b->arg ? b->arg : "");
-            else if (b->action == ACT_RESTART)
-                snprintf(line, sizeof line, "%s+%-10s restart zzwm (keeps windows)",
-                         mods, keyname ? keyname : "?");
             else
-                snprintf(line, sizeof line, "%s+%-10s close focused window",
-                         mods, keyname ? keyname : "?");
+                snprintf(line, sizeof line, "%s+%-10s %s",
+                         mods, keyname ? keyname : "?", action_desc(b->action));
             XDrawString(dpy, win, gc, 8, y, line, (int)strlen(line));
             y += lh;
         }
