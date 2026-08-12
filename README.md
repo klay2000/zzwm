@@ -18,6 +18,18 @@ Four binaries: `zzwm` (the main window manager) plus three small utility apps in
   bindings table directly, so it always matches the real configuration; any
   keypress closes it, not a click.
 
+**Multi-monitor** — all clients live on one shared canvas. Each physical
+monitor (as reported by XRandR) gets its own independent pan position and
+zoom level onto that canvas, so one monitor can be zoomed into one part of
+the canvas while another shows a different position/zoom of the same
+windows. Scroll/pan/move/resize all act on whichever monitor the pointer is
+over, as do the view and window-size hotkeys — "view focused", "view all"
+and "zoom 1:1" retarget only that monitor's viewport, and the grow/shrink
+size steps divide that monitor's dimensions. Each monitor's pan/zoom is
+restored across a restart. Monitor layout is re-read when monitors are plugged/unplugged or
+moved; a monitor that keeps its RandR output name across a reconfiguration
+keeps its pan/zoom.
+
 ## Controls
 (mostly reconfigurable)
 | Input | Action |
@@ -112,11 +124,11 @@ No changes to any `.c` files are needed.
 make
 ```
 
-Requires: `libX11`, `libXrender`, `libXcomposite`, `libXdamage`, `libXpresent`, and `libXInput`.
+Requires: `libX11`, `libXrender`, `libXcomposite`, `libXdamage`, `libXpresent`, `libXInput`, and `libXrandr`.
 
 ```sh
 # Debian/Ubuntu:
-apt install libx11-dev libxrender-dev libxcomposite-dev libxdamage-dev libxpresent-dev libxi-dev xserver-xephyr
+apt install libx11-dev libxrender-dev libxcomposite-dev libxdamage-dev libxpresent-dev libxi-dev libxrandr-dev xserver-xephyr
 ```
 
 Always test inside a nested X server:

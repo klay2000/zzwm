@@ -13,7 +13,7 @@
  *
  * See config.h for keybindings and the SNAP_* edge-snapping settings.
  *
- * Build:  cc -O2 -o zzwm zzwm.c -lX11 -lXrender -lXcomposite -lXdamage -lXfixes -lXi -lXpresent -lm
+ * Build:  cc -O2 -o zzwm zzwm.c -lX11 -lXrender -lXcomposite -lXdamage -lXfixes -lXi -lXpresent -lXrandr -lm
  * Test:   Xephyr :1 -screen 1280x800 && DISPLAY=:1 ./zzwm
  */
 
@@ -37,12 +37,14 @@
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/Xpresent.h>
+#include <X11/extensions/Xrandr.h>
 #include <X11/extensions/Xrender.h>
 
 #include "appearance.h"
 
-#define GESTURE_MOD  Mod4Mask   // held to turn a click/scroll into a WM gesture (Super)
-#define MAX_CLIENTS  64
+#define GESTURE_MOD   Mod4Mask   // held to turn a click/scroll into a WM gesture (Super)
+#define MAX_CLIENTS   64
+#define MAX_MONITORS  16
 
 typedef enum { ACT_SPAWN, ACT_CLOSE, ACT_RESTART,
                ACT_VIEW_FOCUSED, ACT_VIEW_ALL, ACT_ZOOM_FULL,
@@ -94,6 +96,17 @@ typedef struct {
     int sw, sh;
     double cx, cy, zoom;
 } Viewport;
+/* Each physical monitor gets its own independent Viewport (pan + zoom) onto
+ * the single shared canvas that holds all Clients. mx/my/mw/mh are the
+ * monitor's position and size within the root window (as reported by
+ * XRandR); Viewport.sw/sh mirror mw/mh so to_screen()/to_canvas() treat the
+ * monitor's own center as the origin for pan/zoom math. */
+typedef struct {
+    int      mx, my, mw, mh;
+    Viewport vp;
+    char     name[64];   /* RandR output name, used to keep a monitor's
+                             viewport stable across reconfiguration */
+} Monitor;
 typedef struct {
     Display  *dpy;
     Window    root, overlay;
@@ -101,10 +114,13 @@ typedef struct {
     Picture   backbuf_pic[2];
     int       buf_busy[2];   /* server may still be presenting/reading this buffer */
     int       cur_buf;       /* buffer to draw into next */
+    int       buf_w, buf_h;  /* size the backbuffers were allocated at */
     int       dirty;         /* a redraw is pending */
     uint32_t  present_serial;
-    int       sw, sh;
-    Viewport  vp;
+    int       sw, sh;        /* full root bounding size, all monitors */
+    Monitor   monitors[MAX_MONITORS];
+    int       nmonitors;
+    int       randr_event;
     XRenderPictFormat *fmt32, *fmt24;
     Client    clients[MAX_CLIENTS];
     int       nclients;
@@ -115,12 +131,12 @@ typedef struct {
     int       xi_opcode;
     int       present_opcode;
     Window    hover_win;   /* client currently parked under the real cursor */
-    int    panning, pan_sx, pan_sy;
+    int    panning, pan_sx, pan_sy, pan_mon;
     double pan_vx, pan_vy;
-    int    moving, move_sx, move_sy;
+    int    moving, move_sx, move_sy, move_mon;
     double move_cx, move_cy;
     Window move_win;
-    int    resizing, resize_sx, resize_sy, resize_cw0, resize_ch0;
+    int    resizing, resize_sx, resize_sy, resize_cw0, resize_ch0, resize_mon;
     double resize_cx0, resize_cy0;
     int    resize_left, resize_top;   /* which edges this drag moves (else right/bottom), by start quadrant */
     Window resize_win;
@@ -153,14 +169,16 @@ static double now_secs(void) {
  * bottom-to-top stacking order. Fixed-point because X properties are integers.
  */
 #define STATE_PROP    "_ZZWM_STATE"
-#define STATE_VERSION 1
-#define STATE_HDR     6
+#define STATE_VERSION 2   /* v1 stored one viewport; v2 stores one per monitor */
+#define STATE_HDR     4   /* version, focused, nclients, nmonitors */
+#define STATE_VPSTRIDE 3  /* cx, cy, zoom -- one per monitor, right after the header */
 #define STATE_STRIDE  5
 
 typedef struct {
     int    valid;
-    double cx, cy, zoom;
     Window focused;
+    int    nvp;
+    struct { double cx, cy, zoom; } vp[MAX_MONITORS];
     int    n;
     struct { Window w; double cx, cy; } c[MAX_CLIENTS];
 } SavedState;
@@ -171,15 +189,24 @@ static volatile sig_atomic_t g_restart_req;
 
 static void on_sigusr1(int sig) { (void)sig; g_restart_req = 1; }
 
+#define STATE_MAX (STATE_HDR + MAX_MONITORS * STATE_VPSTRIDE + MAX_CLIENTS * STATE_STRIDE)
+
 static void save_state(ZWM *z) {
-    long buf[STATE_HDR + MAX_CLIENTS * STATE_STRIDE];
+    long buf[STATE_MAX];
     int n = 0;
     buf[n++] = STATE_VERSION;
-    buf[n++] = lround(z->vp.cx * 256.0);
-    buf[n++] = lround(z->vp.cy * 256.0);
-    buf[n++] = lround(z->vp.zoom * 65536.0);
     buf[n++] = (long)z->focused;
     buf[n++] = z->nclients;
+    buf[n++] = z->nmonitors;
+    // viewports go out in monitor-list order; a restart re-detects the same layout, so
+    // index matching is enough here (detect_monitors() matches by output name instead,
+    // for the live-reconfiguration case where the list itself changes)
+    for (int i = 0; i < z->nmonitors; i++) {
+        Viewport *v = &z->monitors[i].vp;
+        buf[n++] = lround(v->cx * 256.0);
+        buf[n++] = lround(v->cy * 256.0);
+        buf[n++] = lround(v->zoom * 65536.0);
+    }
     for (int i = 0; i < z->nclients; i++) {
         Client *c = &z->clients[i];
         buf[n++] = (long)c->window;
@@ -199,24 +226,34 @@ static void load_state(Display *dpy, Window root, SavedState *s) {
     int fmt; unsigned long nitems, after; unsigned char *data = NULL;
     s->valid = 0;
     if (prop == None) return;
-    if (XGetWindowProperty(dpy, root, prop, 0, STATE_HDR + MAX_CLIENTS * STATE_STRIDE,
+    if (XGetWindowProperty(dpy, root, prop, 0, STATE_MAX,
                            False, XA_CARDINAL, &type, &fmt, &nitems, &after, &data)
             != Success)
         return;
     long *v = (long *)data;
     // format 32 arrives as long[], zero-extended: sign-extend back through int32_t
     if (data && fmt == 32 && nitems >= STATE_HDR && (int32_t)(uint32_t)v[0] == STATE_VERSION) {
-        s->cx      = (int32_t)(uint32_t)v[1] / 256.0;
-        s->cy      = (int32_t)(uint32_t)v[2] / 256.0;
-        s->zoom    = (int32_t)(uint32_t)v[3] / 65536.0;
-        s->focused = (Window)(uint32_t)v[4];
-        s->n       = (int32_t)(uint32_t)v[5];
+        s->focused = (Window)(uint32_t)v[1];
+        s->n       = (int32_t)(uint32_t)v[2];
+        s->nvp     = (int32_t)(uint32_t)v[3];
         if (s->n < 0) s->n = 0;
         if (s->n > MAX_CLIENTS) s->n = MAX_CLIENTS;
-        if ((unsigned long)(STATE_HDR + s->n * STATE_STRIDE) > nitems) s->n = 0;
-        if (s->zoom < ZOOM_MIN || s->zoom > ZOOM_MAX) s->zoom = 1.0;
+        if (s->nvp < 0) s->nvp = 0;
+        if (s->nvp > MAX_MONITORS) s->nvp = MAX_MONITORS;
+        // the viewport block sits between the header and the clients, so a truncated
+        // property has to invalidate it before the client offsets are computed from it
+        if ((unsigned long)(STATE_HDR + s->nvp * STATE_VPSTRIDE) > nitems) s->nvp = 0;
+        int cbase = STATE_HDR + s->nvp * STATE_VPSTRIDE;
+        if ((unsigned long)(cbase + s->n * STATE_STRIDE) > nitems) s->n = 0;
+        for (int i = 0; i < s->nvp; i++) {
+            long *e = v + STATE_HDR + i * STATE_VPSTRIDE;
+            s->vp[i].cx   = (int32_t)(uint32_t)e[0] / 256.0;
+            s->vp[i].cy   = (int32_t)(uint32_t)e[1] / 256.0;
+            s->vp[i].zoom = (int32_t)(uint32_t)e[2] / 65536.0;
+            if (s->vp[i].zoom < ZOOM_MIN || s->vp[i].zoom > ZOOM_MAX) s->vp[i].zoom = 1.0;
+        }
         for (int i = 0; i < s->n; i++) {
-            long *e = v + STATE_HDR + i * STATE_STRIDE;
+            long *e = v + cbase + i * STATE_STRIDE;
             s->c[i].w  = (Window)(uint32_t)e[0];
             s->c[i].cx = (int32_t)(uint32_t)e[1] / 256.0;
             s->c[i].cy = (int32_t)(uint32_t)e[2] / 256.0;
@@ -263,28 +300,45 @@ static int load_client_geom(ZWM *z, Window w, double *cx, double *cy) {
     return ok;
 }
 
+// one viewport per monitor, in monitor-list order, prefixed by the count so a
+// layout that changed between runs is detected rather than silently misapplied
 static void save_viewport(ZWM *z) {
-    long v[3] = { lround(z->vp.cx * 256.0), lround(z->vp.cy * 256.0),
-                  lround(z->vp.zoom * 65536.0) };
+    long v[1 + MAX_MONITORS * 3];
+    int n = 0;
+    v[n++] = z->nmonitors;
+    for (int i = 0; i < z->nmonitors; i++) {
+        Viewport *vp = &z->monitors[i].vp;
+        v[n++] = lround(vp->cx * 256.0);
+        v[n++] = lround(vp->cy * 256.0);
+        v[n++] = lround(vp->zoom * 65536.0);
+    }
     XChangeProperty(z->dpy, z->root, XInternAtom(z->dpy, VIEW_PROP, False),
-                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)v, 3);
+                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)v, n);
 }
 
-static int load_viewport(Display *dpy, Window root, Viewport *vp) {
+// applies the saved viewports to the current monitor list by index. Only takes effect
+// when the counts agree -- a different monitor count means the indices no longer refer
+// to the same screens, and the fresh defaults from detect_monitors() are the safer answer
+static int load_viewports(Display *dpy, Window root, Monitor *mons, int nmon) {
     Atom prop = XInternAtom(dpy, VIEW_PROP, True), type;
     int fmt; unsigned long nitems, after; unsigned char *data = NULL;
     if (prop == None) return 0;
-    if (XGetWindowProperty(dpy, root, prop, 0, 3, False, XA_CARDINAL,
+    if (XGetWindowProperty(dpy, root, prop, 0, 1 + MAX_MONITORS * 3, False, XA_CARDINAL,
                            &type, &fmt, &nitems, &after, &data) != Success)
         return 0;
     int ok = 0;
-    if (data && fmt == 32 && nitems >= 3) {
+    if (data && fmt == 32 && nitems >= 1) {
         long *v = (long *)data;
-        double zoom = (int32_t)(uint32_t)v[2] / 65536.0;
-        if (zoom >= ZOOM_MIN && zoom <= ZOOM_MAX) {
-            vp->cx = (int32_t)(uint32_t)v[0] / 256.0;
-            vp->cy = (int32_t)(uint32_t)v[1] / 256.0;
-            vp->zoom = zoom;
+        int saved = (int32_t)(uint32_t)v[0];
+        if (saved == nmon && nitems >= (unsigned long)(1 + saved * 3)) {
+            for (int i = 0; i < saved; i++) {
+                long *e = v + 1 + i * 3;
+                double zoom = (int32_t)(uint32_t)e[2] / 65536.0;
+                if (zoom < ZOOM_MIN || zoom > ZOOM_MAX) continue;
+                mons[i].vp.cx   = (int32_t)(uint32_t)e[0] / 256.0;
+                mons[i].vp.cy   = (int32_t)(uint32_t)e[1] / 256.0;
+                mons[i].vp.zoom = zoom;
+            }
             ok = 1;
         }
     }
@@ -349,10 +403,22 @@ static Client *find(ZWM *z, Window w) {
     return NULL;
 }
 
-static Client *hit(ZWM *z, int sx, int sy) {
+// resolves a root-relative point to the Monitor it falls within; falls back to the first
+// monitor for points outside every monitor's bounds (e.g. a drag briefly crossing a gap)
+static Monitor *find_monitor(ZWM *z, int x_root, int y_root) {
+    for (int i = 0; i < z->nmonitors; i++) {
+        Monitor *m = &z->monitors[i];
+        if (x_root >= m->mx && x_root < m->mx + m->mw &&
+            y_root >= m->my && y_root < m->my + m->mh) return m;
+    }
+    return &z->monitors[0];
+}
+
+// sx/sy are monitor-local (relative to m->mx/m->my)
+static Client *hit(ZWM *z, Monitor *m, int sx, int sy) {
     for (int i = z->nclients - 1; i >= 0; i--) {
         int x, y, w, h;
-        srect(&z->clients[i], &z->vp, &x, &y, &w, &h);
+        srect(&z->clients[i], &m->vp, &x, &y, &w, &h);
         if (sx >= x && sx < x+w && sy >= y && sy < y+h) return &z->clients[i];
     }
     return NULL;
@@ -417,23 +483,38 @@ static void park(ZWM *z, Client *c) {
     XMoveResizeWindow(z->dpy, c->window, -(c->cw+32), -(c->ch+32), c->cw, c->ch);
 }
 
-/* ---- view and size hotkeys (see config.h bindings) ------------------------- */
+/* ---- view and size hotkeys (see config.h bindings) -------------------------
+ *
+ * Every monitor is an independent viewport onto one shared canvas, so a keyboard
+ * action has to pick which viewport it retargets. All of these act on the monitor
+ * under the pointer, matching the mouse gestures, which are pointer-scoped already. */
 
-// centre the viewport on a canvas rect and pick the zoom that just fits it,
+// the monitor the cursor is currently on; monitors[0] if the pointer is on another
+// screen entirely (multi-screen X display) and the query fails
+static Monitor *pointer_monitor(ZWM *z) {
+    Window r, child;
+    int rx, ry, wx, wy;
+    unsigned int mask;
+    if (!XQueryPointer(z->dpy, z->root, &r, &child, &rx, &ry, &wx, &wy, &mask))
+        return &z->monitors[0];
+    return find_monitor(z, rx, ry);
+}
+
+// centre m's viewport on a canvas rect and pick the zoom that just fits it,
 // VIEW_MARGIN leaving a little air around the edges
-static void view_rect(ZWM *z, double l, double t, double w, double h) {
+static void view_rect(Monitor *m, double l, double t, double w, double h) {
     if (w <= 0 || h <= 0) return;
-    double zx = z->sw / (w * VIEW_MARGIN), zy = z->sh / (h * VIEW_MARGIN);
+    double zx = m->mw / (w * VIEW_MARGIN), zy = m->mh / (h * VIEW_MARGIN);
     double zoom = zx < zy ? zx : zy;
-    z->vp.zoom = zoom < ZOOM_MIN ? ZOOM_MIN : zoom > ZOOM_MAX ? ZOOM_MAX : zoom;
-    z->vp.cx = l + w / 2.0;
-    z->vp.cy = t + h / 2.0;
+    m->vp.zoom = zoom < ZOOM_MIN ? ZOOM_MIN : zoom > ZOOM_MAX ? ZOOM_MAX : zoom;
+    m->vp.cx = l + w / 2.0;
+    m->vp.cy = t + h / 2.0;
 }
 
 static void view_focused(ZWM *z) {
     Client *c = find(z, z->focused);
     if (!c) return;
-    view_rect(z, c->cx, c->cy, c->cw, c->ch);
+    view_rect(pointer_monitor(z), c->cx, c->cy, c->cw, c->ch);
 }
 
 static void view_all(ZWM *z) {
@@ -447,7 +528,7 @@ static void view_all(ZWM *z) {
         if (c->cx + c->cw > r) r = c->cx + c->cw;
         if (c->cy + c->ch > b) b = c->cy + c->ch;
     }
-    view_rect(z, l, t, r - l, b - t);
+    view_rect(pointer_monitor(z), l, t, r - l, b - t);
 }
 
 // which screen/2^n step a size currently sits on (nearest one, so a hand-resized
@@ -465,14 +546,15 @@ static int detent_level(double size, double screen) {
 static void resize_step(ZWM *z, int dir) {
     Client *c = find(z, z->focused);
     if (!c) return;
-    int nw = detent_level(c->cw, z->sw) + dir;
-    int nh = detent_level(c->ch, z->sh) + dir;
+    Monitor *m = pointer_monitor(z);
+    int nw = detent_level(c->cw, m->mw) + dir;
+    int nh = detent_level(c->ch, m->mh) + dir;
     if (nw < 0) nw = 0;
     if (nh < 0) nh = 0;
     if (nw > SIZE_DETENT_LEVELS - 1) nw = SIZE_DETENT_LEVELS - 1;
     if (nh > SIZE_DETENT_LEVELS - 1) nh = SIZE_DETENT_LEVELS - 1;
-    c->cw = (int)(z->sw / (double)(1 << nw) + 0.5);
-    c->ch = (int)(z->sh / (double)(1 << nh) + 0.5);
+    c->cw = (int)(m->mw / (double)(1 << nw) + 0.5);
+    c->ch = (int)(m->mh / (double)(1 << nh) + 0.5);
     park(z, c);
 }
 
@@ -485,7 +567,10 @@ static Client *manage(ZWM *z, Window w) {
     // a placement saved by a previous instance wins: the window's real geometry is
     // wherever park() left it, which is off-screen and meaningless as a canvas position
     c->restored = load_client_geom(z, w, &c->cx, &c->cy);
-    if (!c->restored) to_canvas(&z->vp, a.x, a.y, &c->cx, &c->cy);
+    if (!c->restored) {
+        Monitor *m = find_monitor(z, a.x, a.y);
+        to_canvas(&m->vp, a.x - m->mx, a.y - m->my, &c->cx, &c->cy);
+    }
     c->cw = a.width; c->ch = a.height; c->depth = a.depth;
     if (!XGetTransientForHint(z->dpy, w, &c->transient_for)) c->transient_for = None;
     char *name = NULL;
@@ -608,28 +693,67 @@ static void composite_window(ZWM *z, Window w, int depth, double zoom, int op,
     XFreePixmap(z->dpy, pix);
 }
 
+// (Re)allocates the two Present backbuffers at the current root size, which grows and
+// shrinks as monitors come and go -- so this runs again on every RRScreenChangeNotify.
+// Compositing into a buffer smaller than the root would silently clip the frame.
+static void alloc_backbufs(ZWM *z) {
+    if (z->backbuf[0] && z->buf_w == z->sw && z->buf_h == z->sh) return;
+
+    XWindowAttributes oa;
+    if (!XGetWindowAttributes(z->dpy, z->overlay, &oa)) return;
+    XRenderPictFormat *ofmt = XRenderFindVisualFormat(z->dpy, oa.visual);
+    if (!ofmt) return;   // keep the old buffers rather than ending up with none at all
+
+    for (int i = 0; i < 2; i++) {
+        if (z->backbuf_pic[i]) XRenderFreePicture(z->dpy, z->backbuf_pic[i]);
+        if (z->backbuf[i])     XFreePixmap(z->dpy, z->backbuf[i]);
+        z->backbuf[i] = XCreatePixmap(z->dpy, z->root, z->sw, z->sh, oa.depth);
+        z->backbuf_pic[i] = XRenderCreatePicture(z->dpy, z->backbuf[i], ofmt, 0, NULL);
+        // a PresentIdleNotify for the pixmap just freed may still be in flight, and it no
+        // longer matches either backbuf[] entry, so on_present_idle() will drop it. Clearing
+        // the busy flags here is therefore the only thing that frees these buffers for use --
+        // waiting for that notify would wedge redrawing permanently.
+        z->buf_busy[i] = 0;
+    }
+    z->cur_buf = 0;
+    z->buf_w = z->sw; z->buf_h = z->sh;
+}
+
 // builds one full frame into the backbuffer that isn't currently owned by the X server
 static void composite_frame(ZWM *z) {
     Picture dst = z->backbuf_pic[z->cur_buf];
     XRenderColor bg = { CANVAS_BG_R * 257, CANVAS_BG_G * 257, CANVAS_BG_B * 257, 0xffff };
-    XRectangle rect = { 0, 0, (unsigned short)z->sw, (unsigned short)z->sh };
-    XRenderFillRectangles(z->dpy, PictOpSrc, dst, &bg, &rect, 1);
+    XRectangle full = { 0, 0, (unsigned short)z->sw, (unsigned short)z->sh };
+    XRenderFillRectangles(z->dpy, PictOpSrc, dst, &bg, &full, 1);
     XRenderColor border_col = { BORDER_R * 257, BORDER_G * 257, BORDER_B * 257, 0xffff };
 
-    for (int i = 0; i < z->nclients; i++) {
-        Client *c = &z->clients[i];
-        int sx, sy, sw, sh;
-        srect(c, &z->vp, &sx, &sy, &sw, &sh);
-        int bw = (int)(BORDER_THICKNESS * z->vp.zoom + 0.5); // scales with zoom, like the window
-        int bx = sx - bw, by = sy - bw, bsw = sw + 2*bw, bsh = sh + 2*bw;
-        if (bx >= z->sw || by >= z->sh || bx+bsw <= 0 || by+bsh <= 0) continue;
-        if (bw > 0) {
-            XRectangle brect = { (short)bx, (short)by,
-                                  (unsigned short)bsw, (unsigned short)bsh };
-            XRenderFillRectangles(z->dpy, PictOpSrc, dst, &border_col, &brect, 1);
+    // each monitor composites the same shared canvas through its own Viewport, clipped to
+    // its own screen rect so a window panned into view on one monitor doesn't bleed onto a
+    // neighbor that happens to be showing the same overlay coordinates
+    for (int mi = 0; mi < z->nmonitors; mi++) {
+        Monitor *m = &z->monitors[mi];
+        XRectangle clip = { (short)m->mx, (short)m->my,
+                             (unsigned short)m->mw, (unsigned short)m->mh };
+        XRenderSetPictureClipRectangles(z->dpy, dst, 0, 0, &clip, 1);
+
+        for (int i = 0; i < z->nclients; i++) {
+            Client *c = &z->clients[i];
+            int sx, sy, sw, sh;
+            srect(c, &m->vp, &sx, &sy, &sw, &sh);
+            if (sx >= m->mw || sy >= m->mh || sx+sw <= 0 || sy+sh <= 0) continue;
+            sx += m->mx; sy += m->my;
+            int bw = (int)(BORDER_THICKNESS * m->vp.zoom + 0.5); // scales with zoom, like the window
+            int bx = sx - bw, by = sy - bw, bsw = sw + 2*bw, bsh = sh + 2*bw;
+            if (bw > 0) {
+                XRectangle brect = { (short)bx, (short)by,
+                                      (unsigned short)bsw, (unsigned short)bsh };
+                XRenderFillRectangles(z->dpy, PictOpSrc, dst, &border_col, &brect, 1);
+            }
+            composite_window(z, c->window, c->depth, m->vp.zoom, PictOpSrc, dst, sx, sy, sw, sh);
         }
-        composite_window(z, c->window, c->depth, z->vp.zoom, PictOpSrc, dst, sx, sy, sw, sh);
     }
+    XRenderSetPictureClipRectangles(z->dpy, dst, 0, 0, &full, 1);
+
     for (int i = 0; i < z->noverride; i++) {
         Window w = z->overrides[i];
         XWindowAttributes a;
@@ -681,8 +805,11 @@ static void on_map(ZWM *z, XMapRequestEvent *ev) {
             c->cx = -c->cw / 2.0; // fixed at the canvas origin, not wherever the viewport is
             c->cy = -c->ch / 2.0;
         } else {
-            c->cx = z->vp.cx - c->cw / 2.0;
-            c->cy = z->vp.cy - c->ch / 2.0;
+            // center on whichever monitor's viewport the pointer is over, so the new
+            // window lands where the user is looking rather than always on one monitor
+            Monitor *m = pointer_monitor(z);
+            c->cx = m->vp.cx - c->cw / 2.0;
+            c->cy = m->vp.cy - c->ch / 2.0;
         }
         save_client_geom(z, c);
     }
@@ -737,33 +864,39 @@ static Client *focus_raise(ZWM *z, Client *c) {
 }
 
 static void on_button(ZWM *z, XButtonEvent *ev) {
+    Monitor *m = find_monitor(z, ev->x_root, ev->y_root);
+    int lx = ev->x_root - m->mx, ly = ev->y_root - m->my;
+
     if (ev->state & GESTURE_MOD) { // a WM gesture, not a client click
         // the mod grab delivers this and leaves the pointer running, but if that grab failed the
         // per-client *sync* grab from manage() caught it instead and input stays frozen until
         // this thaws it. Harmless in the first case, essential in the second.
         XAllowEvents(z->dpy, AsyncPointer, ev->time);
-        if (ev->button == 4)      { zoom_at(&z->vp, ev->x_root, ev->y_root, ZOOM_SPEED);     save_viewport(z); request_redraw(z); }
-        else if (ev->button == 5) { zoom_at(&z->vp, ev->x_root, ev->y_root, 1.0/ZOOM_SPEED); save_viewport(z); request_redraw(z); }
+        if (ev->button == 4)      { zoom_at(&m->vp, lx, ly, ZOOM_SPEED);     save_viewport(z); request_redraw(z); }
+        else if (ev->button == 5) { zoom_at(&m->vp, lx, ly, 1.0/ZOOM_SPEED); save_viewport(z); request_redraw(z); }
         else if (ev->button == 2) {
             z->panning = 1; z->pan_sx = ev->x_root; z->pan_sy = ev->y_root;
-            z->pan_vx = z->vp.cx; z->pan_vy = z->vp.cy;
+            z->pan_mon = (int)(m - z->monitors);
+            z->pan_vx = m->vp.cx; z->pan_vy = m->vp.cy;
         } else if (ev->button == 1 || ev->button == 3) {
-            Client *c = hit(z, ev->x_root, ev->y_root);
+            Client *c = hit(z, m, lx, ly);
             if (!c) return;
             c = focus_raise(z, c);
             if (ev->button == 1 && !c->anchor) {
                 z->moving = 1; z->move_win = c->window;
                 z->move_sx = ev->x_root; z->move_sy = ev->y_root;
                 z->move_cx = c->cx;      z->move_cy = c->cy;
+                z->move_mon = (int)(m - z->monitors);
             } else if (ev->button == 3) {
                 z->resizing = 1; z->resize_win = c->window;
                 z->resize_sx = ev->x_root; z->resize_sy = ev->y_root;
                 z->resize_cw0 = c->cw;     z->resize_ch0 = c->ch;
                 z->resize_cx0 = c->cx;     z->resize_cy0 = c->cy;
+                z->resize_mon = (int)(m - z->monitors);
                 // the drag moves the edges of whichever quadrant it started in (top-left drag
                 // moves the top+left edges, etc.), so any corner can be grabbed
                 int wx, wy;
-                to_client_local(c, &z->vp, ev->x_root, ev->y_root, &wx, &wy);
+                to_client_local(c, &m->vp, lx, ly, &wx, &wy);
                 z->resize_left = wx < c->cw / 2;
                 z->resize_top  = wy < c->ch / 2;
             } // else: Super+left-drag on an anchor window, which never moves
@@ -870,14 +1003,16 @@ static void snap_resize(ZWM *z, Client *c, int move_left, int move_top,
 // without measuring. Only the edges this drag moves shift, same as snap_resize(). Axes that
 // already snapped to another window's edge are skipped -- that alignment is the more
 // specific intent, and fighting over one axis would make both feel unreliable.
-static void size_detent(ZWM *z, int move_left, int move_top,
+// m is the monitor the drag started on: detents divide that monitor, not the whole
+// multi-monitor root, so "half screen" still means half of the screen you're working on
+static void size_detent(Monitor *m, int move_left, int move_top,
                         double *l, double *t, double *r, double *b,
                         int got_x, int got_y) {
     if (!SIZE_DETENT_ENABLED) return;
     if (!got_x) {
         double w = *r - *l, best = SIZE_DETENT_DIST, target = 0;
         for (int n = 0; n < SIZE_DETENT_LEVELS; n++) {
-            double cand = z->sw / (double)(1 << n);
+            double cand = m->mw / (double)(1 << n);
             if (fabs(w - cand) < best) { best = fabs(w - cand); target = cand; }
         }
         if (target > 0) { if (move_left) *l = *r - target; else *r = *l + target; }
@@ -885,7 +1020,7 @@ static void size_detent(ZWM *z, int move_left, int move_top,
     if (!got_y) {
         double h = *b - *t, best = SIZE_DETENT_DIST, target = 0;
         for (int n = 0; n < SIZE_DETENT_LEVELS; n++) {
-            double cand = z->sh / (double)(1 << n);
+            double cand = m->mh / (double)(1 << n);
             if (fabs(h - cand) < best) { best = fabs(h - cand); target = cand; }
         }
         if (target > 0) { if (move_top) *t = *b - target; else *b = *t + target; }
@@ -898,8 +1033,9 @@ static void on_motion(ZWM *z, XMotionEvent *ev) {
     if (z->moving) {
         Client *c = find(z, z->move_win);
         if (c) {
-            double dx = (ev->x_root - z->move_sx) / z->vp.zoom;
-            double dy = (ev->y_root - z->move_sy) / z->vp.zoom;
+            Monitor *m = &z->monitors[z->move_mon];
+            double dx = (ev->x_root - z->move_sx) / m->vp.zoom;
+            double dy = (ev->y_root - z->move_sy) / m->vp.zoom;
             snap_translate(z, c, z->move_cx, z->move_cy, &dx, &dy);
             c->cx = z->move_cx + dx;
             c->cy = z->move_cy + dy;
@@ -908,15 +1044,16 @@ static void on_motion(ZWM *z, XMotionEvent *ev) {
     } else if (z->resizing) {
         Client *c = find(z, z->resize_win);
         if (c) {
-            double dx = (ev->x_root - z->resize_sx) / z->vp.zoom;
-            double dy = (ev->y_root - z->resize_sy) / z->vp.zoom;
+            Monitor *m = &z->monitors[z->resize_mon];
+            double dx = (ev->x_root - z->resize_sx) / m->vp.zoom;
+            double dy = (ev->y_root - z->resize_sy) / m->vp.zoom;
             double l = z->resize_cx0, t = z->resize_cy0;
             double r = l + z->resize_cw0, b = t + z->resize_ch0;
             if (z->resize_left) l += dx; else r += dx;
             if (z->resize_top)  t += dy; else b += dy;
             int got_x, got_y;
             snap_resize(z, c, z->resize_left, z->resize_top, &l, &t, &r, &b, &got_x, &got_y);
-            size_detent(z, z->resize_left, z->resize_top, &l, &t, &r, &b, got_x, got_y);
+            size_detent(m, z->resize_left, z->resize_top, &l, &t, &r, &b, got_x, got_y);
             // enforce the 20px minimum by pushing the moving edge back, never the fixed one
             if (r - l < 20) { if (z->resize_left) l = r - 20; else r = l + 20; }
             if (b - t < 20) { if (z->resize_top)  t = b - 20; else b = t + 20; }
@@ -926,8 +1063,9 @@ static void on_motion(ZWM *z, XMotionEvent *ev) {
             request_redraw(z);
         }
     } else if (z->panning) {
-        z->vp.cx = z->pan_vx - (ev->x_root - z->pan_sx) / z->vp.zoom;
-        z->vp.cy = z->pan_vy - (ev->y_root - z->pan_sy) / z->vp.zoom;
+        Monitor *m = &z->monitors[z->pan_mon];
+        m->vp.cx = z->pan_vx - (ev->x_root - z->pan_sx) / m->vp.zoom;
+        m->vp.cy = z->pan_vy - (ev->y_root - z->pan_sy) / m->vp.zoom;
         request_redraw(z);
     }
 }
@@ -944,9 +1082,12 @@ static void on_hover(ZWM *z) {
                         &root_x, &root_y, &win_x, &win_y, &mask))
         return;
 
+    Monitor *m = find_monitor(z, root_x, root_y);
+    int lx = root_x - m->mx, ly = root_y - m->my;
+
     XWindowAttributes a;
     Window ov = hit_override(z, root_x, root_y, &a);
-    Client *c = ov ? NULL : hit(z, root_x, root_y);
+    Client *c = ov ? NULL : hit(z, m, lx, ly);
     if (c && z->hover_win && c->window != z->hover_win) {
         Client *prev = find(z, z->hover_win);
         if (prev) park(z, prev);
@@ -964,7 +1105,7 @@ static void on_hover(ZWM *z) {
     }
 
     int wx, wy;
-    to_client_local(c, &z->vp, root_x, root_y, &wx, &wy);
+    to_client_local(c, &m->vp, lx, ly, &wx, &wy);
     // reposition only -- real stacking is left alone here so hovering never bumps an
     // open menu/dropdown's popup out from under itself (see focus_raise() for the raise)
     XMoveWindow(z->dpy, c->window, root_x - wx, root_y - wy);
@@ -987,7 +1128,8 @@ static void on_key(ZWM *z, XKeyEvent *ev) {
         case ACT_VIEW_ALL:     view_all(z);     save_viewport(z); break;
         case ACT_ZOOM_FULL: {
             double zoom = 1.0;   // native scale, if the configured limits allow it
-            z->vp.zoom = zoom < ZOOM_MIN ? ZOOM_MIN : zoom > ZOOM_MAX ? ZOOM_MAX : zoom;
+            Monitor *m = pointer_monitor(z);
+            m->vp.zoom = zoom < ZOOM_MIN ? ZOOM_MIN : zoom > ZOOM_MAX ? ZOOM_MAX : zoom;
             save_viewport(z);
             break;
         }
@@ -1003,22 +1145,86 @@ static void on_key(ZWM *z, XKeyEvent *ev) {
     }
 }
 
+// (re)builds the monitor list from XRandR. A monitor that matches an existing one by output
+// name keeps its current pan/zoom; a newly connected monitor starts centered at the canvas
+// origin, unzoomed. Falls back to a single monitor spanning the whole root if XRandR reports
+// none (e.g. a plain Xephyr session with no monitors configured)
+static void detect_monitors(ZWM *z) {
+    XWindowAttributes ra;
+    if (XGetWindowAttributes(z->dpy, z->root, &ra)) { z->sw = ra.width; z->sh = ra.height; }
+
+    Monitor old[MAX_MONITORS];
+    int nold = z->nmonitors;
+    memcpy(old, z->monitors, sizeof(old));
+    int old_used[MAX_MONITORS] = {0}; // each previous monitor's viewport can be claimed at most once
+
+    XRRMonitorInfo *info = NULL;
+    int n = 0;
+    {
+        int got = 0;
+        XRRMonitorInfo *r = XRRGetMonitors(z->dpy, z->root, True, &got);
+        if (r && got > 0) { info = r; n = got; }
+        else if (r) XRRFreeMonitors(r);
+    }
+    if (n <= 0) n = 1;
+    if (n > MAX_MONITORS) n = MAX_MONITORS;
+    z->nmonitors = n;
+
+    for (int i = 0; i < n; i++) {
+        Monitor *m = &z->monitors[i];
+        if (info) {
+            m->mx = info[i].x; m->my = info[i].y;
+            m->mw = info[i].width; m->mh = info[i].height;
+            char *aname = XGetAtomName(z->dpy, info[i].name);
+            snprintf(m->name, sizeof(m->name), "%s", aname ? aname : "");
+            if (aname) XFree(aname);
+        } else {
+            m->mx = 0; m->my = 0; m->mw = z->sw; m->mh = z->sh;
+            snprintf(m->name, sizeof(m->name), "default");
+        }
+        m->vp.sw = m->mw; m->vp.sh = m->mh;
+
+        // an empty name can't be trusted to identify a unique output (and would otherwise let
+        // two distinct monitors both claim the same stale viewport), so only match on names
+        // we actually got from XRandR, and only once per previous monitor
+        int matched = 0;
+        if (m->name[0]) {
+            for (int j = 0; j < nold; j++) {
+                if (!old_used[j] && !strcmp(old[j].name, m->name)) {
+                    m->vp.cx = old[j].vp.cx; m->vp.cy = old[j].vp.cy; m->vp.zoom = old[j].vp.zoom;
+                    old_used[j] = 1;
+                    matched = 1; break;
+                }
+            }
+        }
+        if (!matched) { m->vp.cx = 0; m->vp.cy = 0; m->vp.zoom = 1.0; }
+    }
+    if (info) XRRFreeMonitors(info);
+
+    if (getenv("ZZWM_DEBUG")) {
+        fprintf(stderr, "zzwm: detected %d monitor(s)\n", z->nmonitors);
+        for (int i = 0; i < z->nmonitors; i++) {
+            Monitor *m = &z->monitors[i];
+            fprintf(stderr, "  [%d] name=%s x=%d y=%d w=%d h=%d\n",
+                    i, m->name, m->mx, m->my, m->mw, m->mh);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     g_argv = argv;
-    ZWM z = { .vp = { .zoom = 1.0 } };
+    ZWM z = {0};
 
     if (!(z.dpy = XOpenDisplay(NULL))) { fputs("zzwm: no display\n", stderr); return 1; }
     int scr = DefaultScreen(z.dpy);
     z.root = RootWindow(z.dpy, scr);
-    z.sw = z.vp.sw = DisplayWidth(z.dpy, scr);
-    z.sh = z.vp.sh = DisplayHeight(z.dpy, scr);
+    z.sw = DisplayWidth(z.dpy, scr);
+    z.sh = DisplayHeight(z.dpy, scr);
 
     XSetErrorHandler(xerr);
-    load_state(z.dpy, z.root, &g_saved);
-    if (g_saved.valid) { z.vp.cx = g_saved.cx; z.vp.cy = g_saved.cy; z.vp.zoom = g_saved.zoom; }
-    else load_viewport(z.dpy, z.root, &z.vp);   // no graceful handover: fall back to the
-                                                // viewport the last instance left on the root
+    load_state(z.dpy, z.root, &g_saved);   // viewports can only be applied once the monitor
+                                           // list exists -- see after detect_monitors() below
 
     // mid-restart the outgoing instance may not have been reaped by the server yet, and only one
     // client at a time may hold SubstructureRedirect on the root -- so wait it out rather than
@@ -1047,6 +1253,22 @@ int main(int argc, char **argv) {
     { int maj = 2, min = 2; XIQueryVersion(z.dpy, &maj, &min); }
     if (!XPresentQueryExtension(z.dpy, &z.present_opcode, &eb, &ee)) {
         fputs("zzwm: no XPresent\n", stderr); return 1;
+    }
+    if (!XRRQueryExtension(z.dpy, &z.randr_event, &ee)) { fputs("zzwm: no XRandR\n", stderr); return 1; }
+    XRRSelectInput(z.dpy, z.root, RRScreenChangeNotifyMask);
+    detect_monitors(&z);
+
+    // now that the monitors exist, restore their viewports: the graceful handover first,
+    // else whatever the last instance left on the root. Both match by index and only apply
+    // when the monitor count agrees, so detect_monitors()' fresh defaults stand otherwise.
+    if (g_saved.valid && g_saved.nvp == z.nmonitors) {
+        for (int i = 0; i < z.nmonitors; i++) {
+            z.monitors[i].vp.cx   = g_saved.vp[i].cx;
+            z.monitors[i].vp.cy   = g_saved.vp[i].cy;
+            z.monitors[i].vp.zoom = g_saved.vp[i].zoom;
+        }
+    } else {
+        load_viewports(z.dpy, z.root, z.monitors, z.nmonitors);
     }
 
     z.wm_protocols = XInternAtom(z.dpy, "WM_PROTOCOLS", False);
@@ -1083,13 +1305,8 @@ int main(int argc, char **argv) {
 
     z.fmt32 = XRenderFindStandardFormat(z.dpy, PictStandardARGB32);
     z.fmt24 = XRenderFindStandardFormat(z.dpy, PictStandardRGB24);
-    XWindowAttributes oa;
-    XGetWindowAttributes(z.dpy, z.overlay, &oa);
-    XRenderPictFormat *ofmt = XRenderFindVisualFormat(z.dpy, oa.visual);
-    for (int i = 0; i < 2; i++) {
-        z.backbuf[i] = XCreatePixmap(z.dpy, z.root, z.sw, z.sh, oa.depth);
-        z.backbuf_pic[i] = XRenderCreatePicture(z.dpy, z.backbuf[i], ofmt, 0, NULL);
-    }
+    alloc_backbufs(&z);
+    if (!z.backbuf[0]) { fputs("zzwm: cannot allocate backbuffers\n", stderr); return 1; }
     XPresentSelectInput(z.dpy, z.overlay, PresentIdleNotifyMask);
 
     Window dummy, *ch; unsigned int n;
@@ -1115,7 +1332,10 @@ int main(int argc, char **argv) {
                 }
             // mapped in the gap between the save and this restore: keep whatever the
             // window's own saved placement says, else treat it as a brand-new window
-            if (!found && !c->restored) { c->cx = z.vp.cx - c->cw / 2.0; c->cy = z.vp.cy - c->ch / 2.0; }
+            if (!found && !c->restored) {
+                Viewport *vp = &pointer_monitor(&z)->vp;
+                c->cx = vp->cx - c->cw / 2.0; c->cy = vp->cy - c->ch / 2.0;
+            }
         }
         // and restack them: the saved list is in bottom-to-top order, which is the array order
         Client ordered[MAX_CLIENTS];
@@ -1164,6 +1384,14 @@ int main(int argc, char **argv) {
         XNextEvent(z.dpy, &ev);
         if (ev.type == z.damage_event + XDamageNotify) {
             XDamageSubtract(z.dpy, ((XDamageNotifyEvent *)&ev)->damage, None, None);
+            request_redraw(&z);
+            continue;
+        }
+        if (ev.type == z.randr_event + RRScreenChangeNotify) {
+            if (getenv("ZZWM_DEBUG")) fputs("zzwm: RRScreenChangeNotify\n", stderr);
+            XRRUpdateConfiguration(&ev);
+            detect_monitors(&z);   // also refreshes z.sw/z.sh from the resized root
+            alloc_backbufs(&z);
             request_redraw(&z);
             continue;
         }
