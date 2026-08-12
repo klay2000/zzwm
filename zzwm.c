@@ -117,6 +117,7 @@ typedef struct {
     int       buf_w, buf_h;  /* size the backbuffers were allocated at */
     int       dirty;         /* a redraw is pending */
     uint32_t  present_serial;
+    int       present_pending;   /* a present is queued but its flip hasn't completed yet */
     int       sw, sh;        /* full root bounding size, all monitors */
     Monitor   monitors[MAX_MONITORS];
     int       nmonitors;
@@ -716,6 +717,9 @@ static void alloc_backbufs(ZWM *z) {
         z->buf_busy[i] = 0;
     }
     z->cur_buf = 0;
+    // same reasoning as the busy flags: the CompleteNotify we were waiting on refers to a
+    // pixmap that no longer exists, so nothing else will ever clear this
+    z->present_pending = 0;
     z->buf_w = z->sw; z->buf_h = z->sh;
 }
 
@@ -763,23 +767,37 @@ static void composite_frame(ZWM *z) {
     }
 }
 
-// hands the just-built backbuffer to the Present extension, which copies it onto the overlay
-// window synced to the next vblank (no PresentOptionAsync) -- this is what kills the tearing
+// Hands the just-built backbuffer to the Present extension, synced to the next vblank
+// (no PresentOptionAsync) -- this is what kills the tearing.
+//
+// PresentOptionCopy is required, not a preference: left to itself the server page-flips a
+// pixmap that covers the whole window, and a flip swaps the scanout buffer of a *single*
+// CRTC. Our overlay spans every monitor, so a flip updates only whichever CRTC the server
+// picked while the rest keep scanning their stale front buffers -- monitors that simply
+// stop redrawing. Forcing a copy updates the whole overlay across all CRTCs.
 static void present(ZWM *z) {
     int i = z->cur_buf;
     XPresentPixmap(z->dpy, z->overlay, z->backbuf[i], ++z->present_serial,
                    None, None, 0, 0, None, None, None,
-                   PresentOptionNone, 0, 0, 0, NULL, 0);
+                   PresentOptionCopy, 0, 0, 0, NULL, 0);
     XFlush(z->dpy);
     z->buf_busy[i] = 1;
+    z->present_pending = 1;
     z->cur_buf = 1 - i;
     z->dirty = 0;
 }
 
-// draws+presents only if the next buffer is free; otherwise leaves dirty set so
-// on_present_idle() retries once the server signals that buffer is no longer in use
+// Draws+presents only when the next buffer is free *and* the previous present has actually
+// completed. Waiting on IdleNotify alone is not enough: it only means the server has finished
+// reading our pixmap, which happens well before the flip lands. Queuing the next present in
+// that gap makes the driver try to flip while a flip is already in flight -- on a multi-CRTC
+// overlay it rejects it ("queue flip during flip ... Device or resource busy") and the CRTC
+// that missed keeps scanning out a stale buffer, which reads as flicker and dead monitors.
+// Gating on CompleteNotify paces us to one present per vblank, which is the most a flip
+// can deliver anyway. Either way dirty stays set, so the retry comes from whichever
+// notification arrives last.
 static void pump_redraw(ZWM *z) {
-    if (!z->dirty || z->buf_busy[z->cur_buf]) return;
+    if (!z->dirty || z->present_pending || z->buf_busy[z->cur_buf]) return;
     composite_frame(z);
     present(z);
 }
@@ -792,6 +810,14 @@ static void request_redraw(ZWM *z) {
 static void on_present_idle(ZWM *z, XPresentIdleNotifyEvent *e) {
     for (int i = 0; i < 2; i++)
         if (z->backbuf[i] == e->pixmap) z->buf_busy[i] = 0;
+    pump_redraw(z);
+}
+
+static void on_present_complete(ZWM *z, XPresentCompleteNotifyEvent *e) {
+    // serial_number is the value we passed to XPresentPixmap (e->serial is Xlib's own event
+    // serial, which is unrelated). Ignore completions for presents older than the one we are
+    // waiting on, so a late notification from a superseded frame can't unblock the pump early.
+    if (e->serial_number >= z->present_serial) z->present_pending = 0;
     pump_redraw(z);
 }
 
@@ -1307,7 +1333,8 @@ int main(int argc, char **argv) {
     z.fmt24 = XRenderFindStandardFormat(z.dpy, PictStandardRGB24);
     alloc_backbufs(&z);
     if (!z.backbuf[0]) { fputs("zzwm: cannot allocate backbuffers\n", stderr); return 1; }
-    XPresentSelectInput(z.dpy, z.overlay, PresentIdleNotifyMask);
+    XPresentSelectInput(z.dpy, z.overlay,
+                        PresentIdleNotifyMask | PresentCompleteNotifyMask);
 
     Window dummy, *ch; unsigned int n;
     XQueryTree(z.dpy, z.root, &dummy, &dummy, &ch, &n);
@@ -1414,6 +1441,8 @@ int main(int argc, char **argv) {
             } else if (ev.xcookie.extension == z.present_opcode && XGetEventData(z.dpy, &ev.xcookie)) {
                 if (ev.xcookie.evtype == PresentIdleNotify)
                     on_present_idle(&z, (XPresentIdleNotifyEvent *)ev.xcookie.data);
+                else if (ev.xcookie.evtype == PresentCompleteNotify)
+                    on_present_complete(&z, (XPresentCompleteNotifyEvent *)ev.xcookie.data);
                 XFreeEventData(z.dpy, &ev.xcookie);
             }
             break;
