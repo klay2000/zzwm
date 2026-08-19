@@ -546,7 +546,7 @@ static int detent_level(double size, double screen) {
 // against its own screen dimension. The top-left corner stays put.
 static void resize_step(ZWM *z, int dir) {
     Client *c = find(z, z->focused);
-    if (!c) return;
+    if (!c || c->anchor) return;   // the anchor sizes itself to its contents
     Monitor *m = pointer_monitor(z);
     int nw = detent_level(c->cw, m->mw) + dir;
     int nh = detent_level(c->ch, m->mh) + dir;
@@ -913,7 +913,7 @@ static void on_button(ZWM *z, XButtonEvent *ev) {
                 z->move_sx = ev->x_root; z->move_sy = ev->y_root;
                 z->move_cx = c->cx;      z->move_cy = c->cy;
                 z->move_mon = (int)(m - z->monitors);
-            } else if (ev->button == 3) {
+            } else if (ev->button == 3 && !c->anchor) {
                 z->resizing = 1; z->resize_win = c->window;
                 z->resize_sx = ev->x_root; z->resize_sy = ev->y_root;
                 z->resize_cw0 = c->cw;     z->resize_ch0 = c->ch;
@@ -925,7 +925,7 @@ static void on_button(ZWM *z, XButtonEvent *ev) {
                 to_client_local(c, &m->vp, lx, ly, &wx, &wy);
                 z->resize_left = wx < c->cw / 2;
                 z->resize_top  = wy < c->ch / 2;
-            } // else: Super+left-drag on an anchor window, which never moves
+            } // else: Super+drag on the anchor window, which neither moves nor resizes
         }
         return;
     }

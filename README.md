@@ -38,7 +38,7 @@ keeps its pan/zoom.
 | Super + Middle-click drag | Pan the canvas |
 | Left-click window | Focus (and raise to top) |
 | Super + left-drag | Move window on canvas (no-op on the base window; snaps to other windows' edges, see Configuration) |
-| Super + right-drag | Resize window (snaps to other windows' edges, and to screen/2ⁿ sizes — see Configuration) |
+| Super + right-drag | Resize window (no-op on the base window; snaps to other windows' edges, and to screen/2ⁿ sizes — see Configuration) |
 | Super + Return | Spawn xterm |
 | Super + Space | Spawn zzwm-run (type a command, Enter to launch) |
 | Super + H | Spawn zzwm-help (keybinding reference) |
@@ -47,7 +47,7 @@ keeps its pan/zoom.
 | Super + F | Centre and fit the view on the focused window |
 | Super + A | Fit every window on screen at once |
 | Super + 0 | Jump back to native scale (zoom 1.0) |
-| Super + = / Super + - | Grow / shrink the focused window one screen/2ⁿ detent |
+| Super + = / Super + - | Grow / shrink the focused window one screen/2ⁿ detent (no-op on the base window) |
 
 ## Configuration
 
@@ -55,7 +55,8 @@ Edit `config.h` and rebuild to change functionality:
 
 - `ANCHOR_NAME` — the X window name (`WM_NAME`/`XStoreName`) of the "base
   window". Whatever window has this name is anchored at the canvas origin
-  instead of the viewport, and can't be closed or moved. Defaults to
+  instead of the viewport, and can't be closed, moved, or resized (it sizes
+  itself to its own contents). Defaults to
   `"zzwm-bar"`, matching `utility-apps/statusbar.c`.
 - Keybindings — each line is `BIND(modifier, keysym, action, arg)`, e.g.
   `BIND(Mod4Mask, XK_Return, ACT_SPAWN, "xterm &")`. Available actions:
