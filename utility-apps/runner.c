@@ -12,6 +12,12 @@
  * be launched by path -- e.g. ~/bin/foo, ./script.sh, /usr/local/bin/thing.
  * Directories complete with a trailing / so you can Tab down into them.
  *
+ * `command@directory` runs command with directory as its working directory
+ * (e.g. `make@~/src/zzwm`), completing directory entries after the @ the same
+ * way. The split only happens when the text after the last @ really is a
+ * directory, so an ordinary argument that contains one -- `ssh user@host` --
+ * still runs verbatim.
+ *
  * Build:  cc -O2 -o zzwm-run runner.c -lX11
  */
 
@@ -50,6 +56,29 @@ typedef struct {
     int   path_re_ok;
     const char *home;
 } App;
+
+// ~ or ~/... -> $HOME/...; anything else is copied through untouched
+static void expand_home(App *a, const char *in, char *out, size_t outsz) {
+    if (in[0] == '~' && (in[1] == 0 || in[1] == '/'))
+        snprintf(out, outsz, "%s%s", a->home, in + 1);
+    else
+        snprintf(out, outsz, "%s", in);
+}
+
+// `command@directory` (see the header): the separator is the *last* @, and only counts as
+// one if what follows it really is a directory -- otherwise `ssh user@host` would lose its
+// argument. Returns the offset of that @ within buf, or -1. dir_out, when given, receives
+// the directory with a leading ~ expanded, ready to chdir() into.
+static int run_at(App *a, const char *buf, char *dir_out, size_t dirsz) {
+    const char *at = strrchr(buf, '@');
+    if (!at || at == buf) return -1;
+    char dir[BUF_MAX * 2];
+    expand_home(a, at + 1, dir, sizeof dir);
+    struct stat st;
+    if (dir[0] == 0 || stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    if (dir_out) snprintf(dir_out, dirsz, "%s", dir);
+    return (int)(at - buf);
+}
 
 static int has_bin(App *a, const char *name) {
     for (int i = 0; i < a->nbins; i++)
@@ -98,18 +127,23 @@ static int cand_cmp(const void *x, const void *y) {
     return strcmp(*(const char *const *)x, *(const char *const *)y);
 }
 
-// complete filesystem entries: split the input into a directory and a partial
+// complete filesystem entries: split the path segment into a directory and a partial
 // basename, list the directory, and offer matches. Candidates keep the input's
 // prefix verbatim (~ and all) so the ghost-text / Tab / Enter paths stay uniform.
-static void filter_paths(App *a) {
-    const char *buf = a->buf;
+// `pre` is text put back in front of every candidate: empty when the whole input is a
+// path, `command@` when completing the directory half of a run-at (see run_at()).
+static void filter_paths(App *a, const char *buf, const char *pre) {
     const char *slash = strrchr(buf, '/');
     char display[BUF_MAX], partial[BUF_MAX], realdir[BUF_MAX * 2];
 
-    if (!slash) {                       // no / yet: only reachable via a leading ~
+    if (!slash && buf[0] == '~') {      // ~ with no / yet
         snprintf(display, sizeof display, "~/");
         snprintf(partial, sizeof partial, "%s", buf + 1);
         snprintf(realdir, sizeof realdir, "%s/", a->home);
+    } else if (!slash) {                // bare name, only reachable after an @: complete
+        display[0] = 0;                 // against the directory zzwm-run itself was started in
+        snprintf(partial, sizeof partial, "%s", buf);
+        snprintf(realdir, sizeof realdir, "./");
     } else {
         size_t dl = (size_t)(slash - buf) + 1;          // through the last /
         if (dl >= sizeof display) return;
@@ -133,8 +167,8 @@ static void filter_paths(App *a) {
         snprintf(realfull, sizeof realfull, "%s%s", realdir, de->d_name);
         struct stat st;
         int isdir = stat(realfull, &st) == 0 && S_ISDIR(st.st_mode);
-        char cand[BUF_MAX * 2];
-        snprintf(cand, sizeof cand, "%s%s%s", display, de->d_name, isdir ? "/" : "");
+        char cand[BUF_MAX * 3];
+        snprintf(cand, sizeof cand, "%s%s%s%s", pre, display, de->d_name, isdir ? "/" : "");
         a->cands[a->ncand++] = strdup(cand);
     }
     closedir(dp);
@@ -145,10 +179,50 @@ static void filter_paths(App *a) {
 static void filter(App *a) {
     free_cands(a);
     if (a->len == 0) return;
-    if (is_path(a)) { filter_paths(a); return; }
+    // after an @ it is a directory being typed, whatever it looks like -- offer entries
+    // even for a bare name, which in command position would have been a $PATH lookup
+    const char *at = strrchr(a->buf, '@');
+    if (at && at != a->buf) {
+        char pre[BUF_MAX];
+        snprintf(pre, sizeof pre, "%.*s", (int)(at - a->buf) + 1, a->buf);
+        filter_paths(a, at + 1, pre);
+        return;
+    }
+    if (is_path(a)) { filter_paths(a, a->buf, ""); return; }
     for (int i = 0; i < a->nbins && a->ncand < MAXCAND; i++)
         if (!strncmp(a->bins[i], a->buf, a->len))
             a->cands[a->ncand++] = a->bins[i];
+}
+
+// single-quote for the shell: ' becomes '\\'', everything else goes through verbatim
+static void shquote(const char *in, char *out, size_t outsz) {
+    size_t o = 0;
+    if (o + 1 < outsz) out[o++] = '\'';
+    for (const char *p = in; *p && o + 5 < outsz; p++) {
+        if (*p == '\'') { memcpy(out + o, "'\\''", 4); o += 4; }
+        else out[o++] = *p;
+    }
+    if (o + 1 < outsz) out[o++] = '\'';
+    out[o < outsz ? o : outsz - 1] = 0;
+}
+
+// run the typed line -- as typed, never the suggestion (Tab is for that), so a command that
+// is a prefix of another stays runnable. `command@directory` runs command from directory;
+// anything else, including an @ that doesn't name one, is passed to the shell unchanged.
+static void launch(App *a) {
+    char dir[BUF_MAX * 2], cmd[BUF_MAX * 6];
+    int at = run_at(a, a->buf, dir, sizeof dir);
+    if (at > 0) {
+        char what[BUF_MAX], qdir[BUF_MAX * 4];
+        snprintf(what, sizeof what, "%.*s", at, a->buf);
+        while (at > 0 && what[at - 1] == ' ') what[--at] = 0;   // `make @~/src` reads fine too
+        if (what[0] == 0) return;
+        shquote(dir, qdir, sizeof qdir);
+        snprintf(cmd, sizeof cmd, "cd %s && %s &", qdir, what);
+    } else {
+        snprintf(cmd, sizeof cmd, "%s &", a->buf);
+    }
+    system(cmd);
 }
 
 static void redraw(App *a) {
@@ -223,14 +297,7 @@ int main(void) {
 
         if (ks == XK_Escape) break;
         if (ks == XK_Return) {
-            if (a.len > 0) {
-                // what was typed, not the suggestion: Tab is how a completion is accepted,
-                // and silently substituting one made every command that is a prefix of
-                // another unrunnable
-                char cmd[BUF_MAX + 2];
-                snprintf(cmd, sizeof cmd, "%s &", a.buf);
-                system(cmd);
-            }
+            if (a.len > 0) launch(&a);
             break;
         }
         if (ks == XK_BackSpace) {

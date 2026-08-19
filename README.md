@@ -9,6 +9,12 @@ Four binaries: `zzwm` (the main window manager) plus three small utility apps in
 
 - `zzwm-run` — a small app launcher (Super+Space). A plain client window, so
   it's managed like any other window: it zooms and pans with the canvas.
+  Type to filter `$PATH`; Tab accepts the suggestion, Enter runs exactly
+  what's typed. Input containing a `/` (or starting with `~`) completes real
+  paths instead, and `command@directory` — e.g. `make@~/src/zzwm` — runs the
+  command from that directory, completing directory entries after the `@`.
+  The `@` is only a separator when what follows it is a real directory, so
+  `ssh user@host` still runs as written.
 - `zzwm-bar` — a minimal status app that doubles as the "base window" (see
   below): zzwm anchors it at the canvas origin (0,0) and won't let it be
   closed or moved, so it acts as a "you are here" reference point as you
@@ -40,7 +46,7 @@ keeps its pan/zoom.
 | Super + left-drag | Move window on canvas (no-op on the base window; snaps to other windows' edges, see Configuration) |
 | Super + right-drag | Resize window (no-op on the base window; snaps to other windows' edges, and to screen/2ⁿ sizes — see Configuration) |
 | Super + Return | Spawn xterm |
-| Super + Space | Spawn zzwm-run (type a command, Tab to accept a completion, Enter to launch what's typed) |
+| Super + Space | Spawn zzwm-run (type a command, Tab to accept a completion, Enter to launch what's typed; `command@directory` runs it there) |
 | Super + H | Spawn zzwm-help (keybinding reference) |
 | Super + Q | Close focused window (no-op on the base window) |
 | Super + Shift + R | Restart zzwm in place, keeping every window open (see Hot restart) |
