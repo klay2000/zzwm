@@ -479,6 +479,17 @@ static void grab_key(Display *dpy, KeyCode code, unsigned int mod, Window w) {
         XGrabKey(dpy, code, mod|locks[i], w, True, GrabModeAsync, GrabModeAsync);
 }
 
+// the anchor is the canvas landmark: it sits centred on the origin whatever its size, so
+// every path that can change its size or placement re-derives its position from the size
+// rather than trusting whatever geometry the window arrived with. Adopting an already-running
+// bar at startup used to take its real X geometry (0,0 at that point, which lands the bar in
+// the top-left corner of the screen instead of the middle), and a bar that resized itself to
+// fit new BAR_CMD output drifted off-centre by half the size change.
+static void place_anchor(Client *c) {
+    c->cx = -c->cw / 2.0;
+    c->cy = -c->ch / 2.0;
+}
+
 // moves the real window off-screen at native size; on_hover() repositions it under the cursor
 static void park(ZWM *z, Client *c) {
     XMoveResizeWindow(z->dpy, c->window, -(c->cw+32), -(c->ch+32), c->cw, c->ch);
@@ -577,6 +588,7 @@ static Client *manage(ZWM *z, Window w) {
     char *name = NULL;
     c->anchor = XFetchName(z->dpy, w, &name) && name && !strcmp(name, ANCHOR_NAME);
     if (name) XFree(name);
+    if (c->anchor) place_anchor(c);   // fixed at the origin, not wherever it was found
     if (a.border_width) XSetWindowBorderWidth(z->dpy, w, 0); // border would otherwise get baked into the composited pixmap
     park(z, c);
     // passive sync grab: on_hover() parks the client under the cursor, then on_button() replays
@@ -828,8 +840,7 @@ static void on_map(ZWM *z, XMapRequestEvent *ev) {
     Client *c = find(z, ev->window);
     if (!c && (c = manage(z, ev->window))) {
         if (c->anchor) {
-            c->cx = -c->cw / 2.0; // fixed at the canvas origin, not wherever the viewport is
-            c->cy = -c->ch / 2.0;
+            place_anchor(c); // fixed at the canvas origin, not wherever the viewport is
         } else {
             // center on whichever monitor's viewport the pointer is over, so the new
             // window lands where the user is looking rather than always on one monitor
@@ -868,6 +879,7 @@ static void on_configure(ZWM *z, XConfigureRequestEvent *ev) {
         // size only; canvas position (c->cx/cy) is ours to manage, not the client's to request
         if (ev->value_mask & CWWidth)  c->cw = ev->width;
         if (ev->value_mask & CWHeight) c->ch = ev->height;
+        if (c->anchor) place_anchor(c);   // stays centred on the origin as it grows/shrinks
         park(z, c);
     } else {
         // not yet managed (e.g. still override-redirect): honor the request as-is
@@ -1352,6 +1364,7 @@ int main(int argc, char **argv) {
     if (g_saved.valid) {
         for (int i = 0; i < z.nclients; i++) {
             Client *c = &z.clients[i];
+            if (c->anchor) continue;   // pinned to the canvas origin by manage()
             int found = 0;
             for (int k = 0; k < g_saved.n && !found; k++)
                 if (g_saved.c[k].w == c->window) {
