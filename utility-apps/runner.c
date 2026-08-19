@@ -3,7 +3,9 @@
  *
  * A plain X11 client -- zzwm manages it like any other window (parked,
  * centred on the viewport, canvas-scaled). Type to filter $PATH executables
- * by prefix; Tab accepts the top suggestion; Enter launches; Escape exits.
+ * by prefix; Tab accepts the top suggestion; Enter launches exactly what is
+ * typed (never the suggestion -- otherwise a command whose name is a prefix
+ * of another, e.g. `vi` next to `vim`, could not be run at all); Escape exits.
  *
  * If the input looks like a filesystem path (starts with ~ or contains a /),
  * it instead completes real directory entries, so arbitrary executables can
@@ -222,9 +224,11 @@ int main(void) {
         if (ks == XK_Escape) break;
         if (ks == XK_Return) {
             if (a.len > 0) {
-                const char *launch = (a.ncand > 0 && !strchr(a.buf, ' ')) ? a.cands[0] : a.buf;
+                // what was typed, not the suggestion: Tab is how a completion is accepted,
+                // and silently substituting one made every command that is a prefix of
+                // another unrunnable
                 char cmd[BUF_MAX + 2];
-                snprintf(cmd, sizeof cmd, "%s &", launch);
+                snprintf(cmd, sizeof cmd, "%s &", a.buf);
                 system(cmd);
             }
             break;

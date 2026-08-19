@@ -40,7 +40,7 @@ keeps its pan/zoom.
 | Super + left-drag | Move window on canvas (no-op on the base window; snaps to other windows' edges, see Configuration) |
 | Super + right-drag | Resize window (no-op on the base window; snaps to other windows' edges, and to screen/2ⁿ sizes — see Configuration) |
 | Super + Return | Spawn xterm |
-| Super + Space | Spawn zzwm-run (type a command, Enter to launch) |
+| Super + Space | Spawn zzwm-run (type a command, Tab to accept a completion, Enter to launch what's typed) |
 | Super + H | Spawn zzwm-help (keybinding reference) |
 | Super + Q | Close focused window (no-op on the base window) |
 | Super + Shift + R | Restart zzwm in place, keeping every window open (see Hot restart) |
