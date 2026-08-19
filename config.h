@@ -74,8 +74,10 @@ BIND(Mod4Mask|Mod1Mask, XK_l, ACT_SPAWN, "pkill -x zzwm &")
 #define SIZE_DETENT_LEVELS  5
 
 /* How much air ACT_VIEW_FOCUSED/ACT_VIEW_ALL leave around what they fit:
- * 1.0 is edge to edge, 1.06 leaves a 6% margin. */
-#define VIEW_MARGIN 1.06
+ * 1.0 is edge to edge, 1.06 leaves a 6% margin. Default 1.0, so a window
+ * that is exactly screen-sized fills the screen rather than sitting a few
+ * percent short of it; raise it if you prefer a little air. */
+#define VIEW_MARGIN 1.0
 
 /* Idle locking: after IDLE_LOCK_TIMEOUT seconds with no keyboard/mouse input,
  * IDLE_LOCK_CMD is run once. IDLE_LOCK_TIMEOUT 0 disables idle locking.

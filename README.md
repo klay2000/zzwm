@@ -92,7 +92,8 @@ Edit `config.h` and rebuild to change functionality:
   as the first. Default `5` (full, 1/2, 1/4, 1/8, 1/16). `ACT_GROW`/
   `ACT_SHRINK` step through these same levels.
 - `VIEW_MARGIN` — air left around what `ACT_VIEW_FOCUSED`/`ACT_VIEW_ALL` fit.
-  `1.0` is edge to edge, default `1.06` leaves a 6% margin.
+  Default `1.0` is edge to edge, so a screen-sized window fills the screen;
+  `1.06` would leave a 6% margin instead.
 
   An axis that snapped to another window's edge keeps that snap rather than
   the detent — the edge alignment is the more specific intent, and letting
