@@ -1,6 +1,6 @@
 # ZZWM (Zoe's Zooming Window Manager)
 
-A small (<1000 lines for the base wm), experimental X11 window manager where all windows live on an infinite 2D canvas. Navigation is spatial: Super+scroll to zoom, Super+middle-drag to pan.
+A small (~1500 lines for the base wm), experimental X11 window manager where all windows live on an infinite 2D canvas. Navigation is spatial: Super+scroll to zoom, Super+middle-drag to pan.
 
 ![ZZWM screenshot](screenshot.png)
 
@@ -132,11 +132,11 @@ No changes to any `.c` files are needed.
 make
 ```
 
-Requires: `libX11`, `libXrender`, `libXcomposite`, `libXdamage`, `libXpresent`, `libXInput`, and `libXrandr`.
+Requires: `libX11`, `libXrender`, `libXcomposite`, `libXdamage`, `libXfixes`, `libXpresent`, `libXInput`, and `libXrandr`.
 
 ```sh
 # Debian/Ubuntu:
-apt install libx11-dev libxrender-dev libxcomposite-dev libxdamage-dev libxpresent-dev libxi-dev libxrandr-dev xserver-xephyr
+apt install libx11-dev libxrender-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxpresent-dev libxi-dev libxrandr-dev xserver-xephyr
 ```
 
 Always test inside a nested X server:
